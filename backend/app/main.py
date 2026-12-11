@@ -24,7 +24,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="BillSetu Backend",
+    title="Bill Setu Backend",
     version="0.1.0",
     description="GST pre-flight preparation and validation API. It does not file returns.",
     lifespan=lifespan,
@@ -42,6 +42,7 @@ app.add_middleware(
 
 
 @app.get("/health", tags=["system"])
+@app.get("/api/health", tags=["system"])
 def health() -> dict[str, str]:
     return {"status": "ok", "service": "billsetu-backend", "version": "0.1.0"}
 

@@ -1,9 +1,12 @@
 import os
 
-from dotenv import load_dotenv
-from pydantic import BaseModel, Field, field_validator
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
 
-load_dotenv()
+from pydantic import BaseModel, Field, field_validator
 
 
 def _secure_cookie_default() -> bool:
@@ -24,8 +27,18 @@ class Settings(BaseModel):
     gemini_primary_model: str | None = Field(default_factory=lambda: os.getenv("GEMINI_PRIMARY_MODEL"))
     gemini_fallback_model: str | None = Field(default_factory=lambda: os.getenv("GEMINI_FALLBACK_MODEL"))
     max_upload_bytes: int = Field(default_factory=lambda: int(os.getenv("MAX_UPLOAD_BYTES", "10485760")))
-    storage_root: str = Field(default_factory=lambda: os.getenv("DOCUMENT_STORAGE_ROOT", ".data/private-documents"))
-    auth_database_path: str = Field(default_factory=lambda: os.getenv("AUTH_DATABASE_PATH", ".data/auth.sqlite3"))
+    storage_root: str = Field(
+        default_factory=lambda: os.getenv(
+            "DOCUMENT_STORAGE_ROOT",
+            "/tmp/billsetu/private-documents" if os.getenv("VERCEL") else ".data/private-documents",
+        )
+    )
+    auth_database_path: str = Field(
+        default_factory=lambda: os.getenv(
+            "AUTH_DATABASE_PATH",
+            "/tmp/billsetu/auth.sqlite3" if os.getenv("VERCEL") else ".data/auth.sqlite3",
+        )
+    )
     auth_session_ttl_seconds: int = Field(
         default_factory=lambda: int(os.getenv("AUTH_SESSION_TTL_SECONDS", "43200")),
         gt=0,
@@ -51,7 +64,7 @@ class Settings(BaseModel):
             origin.strip()
             for origin in os.getenv(
                 "CORS_ALLOWED_ORIGINS",
-                "http://localhost:4173,http://127.0.0.1:4173",
+                "http://localhost:4173,http://127.0.0.1:4173,http://localhost:5173,http://127.0.0.1:5173,https://billsetu-gamma.vercel.app,https://billsetu.vercel.app,https://billsetu-vanshchaudhary001s-projects.vercel.app",
             ).split(",")
             if origin.strip()
         ]

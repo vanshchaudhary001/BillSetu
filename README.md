@@ -4,6 +4,8 @@
 
 BillSetu is a local-first GST preparation prototype for micro-enterprises that still work with paper receipts, handwritten bills, and sales registers. It helps a shop owner capture, understand, and correct records before handing them to a CA or the official GST workflow. Its job is to make the review step understandable; it does not replace a tax professional or file a return.
 
+For full architecture, deterministic rule details (R01–R12), security/audit design, test results, and the hackathon demo script, see [docs/HACKATHON_PRESENTATION.md](docs/HACKATHON_PRESENTATION.md).
+
 ## Run on your computer
 
 From this folder, run:

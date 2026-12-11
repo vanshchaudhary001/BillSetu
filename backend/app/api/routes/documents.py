@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFil
 from app.api.dependencies import get_active_business
 from app.schemas.audit import AuditEvent
 from app.schemas.documents import DocumentRecord, ExtractResponse
-from app.services.audit_service import AuditService
+from app.services.audit_service import AuditIntegrityError, AuditService
 from app.services.auth_service import BusinessRecord
 from app.services.document_service import DocumentService
 from app.services.extraction_service import (
@@ -122,4 +122,10 @@ def get_document_audit(
     business: BusinessRecord = Depends(get_active_business),
 ) -> list[AuditEvent]:
     owned_document(document_id, business)
-    return audit.list_for_document(document_id, business_id=business.id)
+    extraction.recover_pending_audit_events(business_id=business.id)
+    try:
+        return audit.list_for_document(document_id, business_id=business.id)
+    except AuditIntegrityError as error:
+        raise HTTPException(
+            status_code=500, detail="Audit log integrity check failed"
+        ) from error

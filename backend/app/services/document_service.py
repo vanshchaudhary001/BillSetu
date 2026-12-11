@@ -1,32 +1,38 @@
 from datetime import datetime, timezone
+import os
 from pathlib import Path
+import tempfile
 from uuid import uuid4
 
 from fastapi import HTTPException, UploadFile
 from PIL import Image
 
-from app.core.config import settings
 from app.core.file_security import read_and_validate, server_filename, suspicious_text
 from app.schemas.documents import DocumentRecord
 from app.services.audit_service import AuditService, record_safely
-from app.storage.json_store import read_json, write_json_atomic
+from app.storage.records_store import RecordsStore, resolve_storage_root
 
 
 class DocumentService:
-    """Private-storage adapter for the milestone; Supabase Storage replaces the local adapter next.
+    """Private-storage adapter with SQLite-backed metadata and atomic file writes.
 
     Every record carries the `business_id` of the business that created it.
     `business_id = None` marks a legacy record and is treated as inaccessible by
     the business-scoped lookups below, which is the only path routes use.
     """
 
-    def __init__(self, audit: AuditService | None = None) -> None:
+    def __init__(
+        self,
+        audit: AuditService | None = None,
+        store: RecordsStore | None = None,
+    ) -> None:
         self.audit = audit
-        self._documents: dict[str, DocumentRecord] = {}
-        self._paths: dict[str, Path] = {}
-        self._root = Path(settings.storage_root)
-        self._metadata_path = self._root.parent / "documents.json"
-        self._load_metadata()
+        self._root = resolve_storage_root()
+        self._store = store or RecordsStore(storage_root=self._root)
+
+    @property
+    def store(self) -> RecordsStore:
+        return self._store
 
     async def upload(
         self, upload: UploadFile, business_id: str | None = None
@@ -56,15 +62,33 @@ class DocumentService:
                     status_code=422,
                     detail="PDF contents could not be parsed",
                 ) from error
+
         document_id = str(uuid4())
-        path = self._root / server_filename(extension)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(data)
+        filename = server_filename(extension)
+        path = self._root / filename
+        self._write_bytes_atomic(path, data)
         status = "quarantined" if "suspicious_instruction_text_detected" in notes else "uploaded"
-        record = DocumentRecord(document_id=document_id, filename=upload.filename or "document", media_type=media_type, extension=extension, size_bytes=len(data), sha256=digest, status=status, created_at=datetime.now(timezone.utc), business_id=owner_id, security_notes=notes)
-        self._documents[document_id] = record
-        self._paths[document_id] = path
-        self._persist_metadata()
+        record = DocumentRecord(
+            document_id=document_id,
+            filename=upload.filename or "document",
+            media_type=media_type,
+            extension=extension,
+            size_bytes=len(data),
+            sha256=digest,
+            status=status,
+            created_at=datetime.now(timezone.utc),
+            business_id=owner_id,
+            security_notes=notes,
+        )
+        try:
+            self._store.insert_document(record, filename)
+        except Exception:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
         record_safely(
             self.audit,
             event_type="document_uploaded",
@@ -94,10 +118,13 @@ class DocumentService:
         return record
 
     def get(self, document_id: str) -> DocumentRecord:
-        record = self._record(document_id)
-        if record is None:
+        try:
+            result = self._store.get_document(document_id)
+        except ValueError as error:
+            raise KeyError(document_id) from error
+        if result is None:
             raise KeyError(document_id)
-        return record
+        return result[0]
 
     def get_owned(self, document_id: str, business_id: str) -> DocumentRecord:
         """Business-scoped lookup: id and owner are resolved as one operation.
@@ -106,34 +133,36 @@ class DocumentService:
         another business all raise the same `KeyError`, so callers cannot tell
         them apart and existence is never disclosed before authorization.
         """
-        record = self._record(document_id)
-        if record is None or not business_id or record.business_id != business_id:
+        try:
+            result = self._store.get_owned_document(document_id, business_id)
+        except ValueError as error:
+            raise KeyError(document_id) from error
+        if result is None:
             raise KeyError(document_id)
-        return record
+        return result[0]
 
     def list_owned(self, business_id: str) -> list[DocumentRecord]:
         """Documents owned by `business_id`; legacy unowned records are excluded."""
-        if not business_id:
-            return []
-        if not self._documents:
-            self._load_metadata()
-        return sorted(
-            (
-                record
-                for record in self._documents.values()
-                if record.business_id == business_id
-            ),
-            key=lambda record: (record.created_at, record.document_id),
-        )
+        return self._store.list_owned_documents(business_id)
 
     def bytes_for(self, document_id: str) -> bytes:
-        self.get(document_id)
-        return self._paths[document_id].read_bytes()
+        try:
+            result = self._store.get_document(document_id)
+        except ValueError as error:
+            raise KeyError(document_id) from error
+        if result is None:
+            raise KeyError(document_id)
+        return result[1].read_bytes()
 
     def bytes_for_owned(self, document_id: str, business_id: str) -> bytes:
         """Authorize against the record before any bytes are read from disk."""
-        self.get_owned(document_id, business_id)
-        return self._paths[document_id].read_bytes()
+        try:
+            result = self._store.get_owned_document(document_id, business_id)
+        except ValueError as error:
+            raise KeyError(document_id) from error
+        if result is None:
+            raise KeyError(document_id)
+        return result[1].read_bytes()
 
     def business_id_for(self, document_id: str) -> str | None:
         """Owning business of a stored document, or None for a legacy record."""
@@ -143,42 +172,37 @@ class DocumentService:
         self, invoice_id: str, business_id: str | None = None
     ) -> str | None:
         """Document linked to an invoice, optionally restricted to one owner."""
-        for document_id, record in self._documents.items():
-            if record.invoice_id != invoice_id:
-                continue
-            if business_id is not None and record.business_id != business_id:
-                continue
-            return document_id
-        return None
+        return self._store.find_document_by_invoice(invoice_id, business_id=business_id)
 
     def mark(self, document_id: str, **changes: object) -> DocumentRecord:
-        current = self.get(document_id)
-        updated = current.model_copy(update=changes)
-        self._documents[document_id] = updated
-        self._persist_metadata()
-        return updated
+        return self._store.update_document(document_id, **changes)
 
-    def _record(self, document_id: str) -> DocumentRecord | None:
-        if document_id not in self._documents:
-            self._load_metadata()
-        return self._documents.get(document_id)
-
-    def _load_metadata(self) -> None:
-        payload = read_json(self._metadata_path, {})
-        for document_id, entry in payload.items():
-            record = DocumentRecord.model_validate(entry["record"])
-            self._documents[document_id] = record
-            self._paths[document_id] = Path(entry["storage_path"])
-
-    def _persist_metadata(self) -> None:
-        payload = {
-            document_id: {
-                "record": record.model_dump(mode="json"),
-                "storage_path": str(self._paths[document_id]),
-            }
-            for document_id, record in self._documents.items()
-        }
-        write_json_atomic(self._metadata_path, payload)
+    @staticmethod
+    def _write_bytes_atomic(path: Path, data: bytes) -> None:
+        """Write `data` to `path` via an fsynced temporary file and os.replace."""
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb",
+                dir=path.parent,
+                prefix=f".{path.name}-",
+                suffix=".tmp",
+                delete=False,
+            ) as temporary_file:
+                temporary_path = temporary_file.name
+                temporary_file.write(data)
+                temporary_file.flush()
+                if hasattr(os, "fsync"):
+                    os.fsync(temporary_file.fileno())
+            os.replace(temporary_path, path)
+            temporary_path = None
+        finally:
+            if temporary_path:
+                try:
+                    os.unlink(temporary_path)
+                except FileNotFoundError:
+                    pass
 
     @staticmethod
     def _normalize_image(data: bytes) -> tuple[bytes, list[str]]:

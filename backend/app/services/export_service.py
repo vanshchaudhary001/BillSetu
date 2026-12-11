@@ -1,4 +1,5 @@
 import csv
+from decimal import Decimal
 import io
 import json
 import re
@@ -64,12 +65,28 @@ def export_filename(invoice_number: str, extension: str) -> str:
     return f"billsetu_{sanitize_filename_component(invoice_number)}_gstr1.{extension}"
 
 
-def _cell(value: object) -> str:
+_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
+
+
+def sanitize_csv_cell(value: object) -> str:
+    """Neutralize spreadsheet formula prefixes on untrusted text without altering numerics."""
     if value is None:
         return ""
     if isinstance(value, bool):
         return "true" if value else "false"
-    return str(value)
+    if isinstance(value, (int, float, Decimal)):
+        return str(value)
+    text = str(value)
+    if not text:
+        return ""
+    stripped = text.lstrip(" \t\r\n\v\f\x00\x01\x02\x03\x04\x05\x06\x07\x08\x0b\x0c\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f")
+    if ord(text[0]) < 0x20 or text.startswith(_FORMULA_PREFIXES) or stripped.startswith(_FORMULA_PREFIXES):
+        return f"'{text}"
+    return text
+
+
+def _cell(value: object) -> str:
+    return sanitize_csv_cell(value)
 
 
 class ExportService:

@@ -11,6 +11,8 @@ AuditEventType = Literal[
     "extraction_completed",
     "extraction_failed",
     "validation_completed",
+    "invoice_updated",
+    "invoice_confirmed",
     "gstr1_generated",
     "export_json_generated",
     "export_csv_generated",

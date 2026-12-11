@@ -18,9 +18,10 @@ from app.schemas.gstr1 import GSTR1Record
 from app.schemas.invoice import CanonicalInvoice, InvoiceTotals, LineItem, Party
 from app.services.audit_service import AuditService
 from app.services.document_service import DocumentService
-from app.services.export_service import CSV_COLUMNS, export_filename
+from app.services.export_service import CSV_COLUMNS, ExportService, export_filename, sanitize_csv_cell
 from app.services.extraction_service import ExtractionService
 from app.services.validation_engine import ValidationEngine
+from app.schemas.validation import ComplianceSummary, ValidationResponse
 from app.validators.r01_gstin import _checksum
 from tests.conftest import own_invoice
 
@@ -258,3 +259,99 @@ def test_blocked_export_records_no_success_event(monkeypatch, tmp_path, sign_in)
         if event.event_type.startswith("export_")
     ]
     assert export_events == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("=cmd|'/C calc'!A0", "'=cmd|'/C calc'!A0"),
+        ("+SUM(1,2)", "'+SUM(1,2)"),
+        ("-1+1", "'-1+1"),
+        ("@SUM(A1)", "'@SUM(A1)"),
+        ("\t=1+1", "'\t=1+1"),
+        ("\r=1+1", "'\r=1+1"),
+        ("\n=1+1", "'\n=1+1"),
+        ("  =SUM(A1)", "'  =SUM(A1)"),
+        (" \t-2", "' \t-2"),
+        ("\x01+1", "'\x01+1"),
+        ("Normal text", "Normal text"),
+        ("INV/26-27/0041", "INV/26-27/0041"),
+        ("\u0936\u0930\u094d\u092e\u093e \u0907\u0932\u0947\u0915\u094d\u091f\u094d\u0930\u093f\u0915\u0932\u094d\u0938", "\u0936\u0930\u094d\u092e\u093e \u0907\u0932\u0947\u0915\u094d\u091f\u094d\u0930\u093f\u0915\u0932\u094d\u0938"),
+        ('Alpha, "Beta"\nLine2', 'Alpha, "Beta"\nLine2'),
+        (Decimal("-100.50"), "-100.50"),
+        (Decimal("45000.00"), "45000.00"),
+        (-42, "-42"),
+        (0, "0"),
+        (-3.14, "-3.14"),
+        (True, "true"),
+        (False, "false"),
+        (None, ""),
+    ],
+)
+def test_sanitize_csv_cell_handles_formulas_numerics_unicode_and_quoting(raw, expected):
+    assert sanitize_csv_cell(raw) == expected
+
+
+def test_csv_export_neutralizes_formula_cells_without_altering_canonical_record(
+    monkeypatch, sign_in
+):
+    crafted = CanonicalInvoice(
+        invoice_number='=HYPERLINK("http://evil","INV1")',
+        invoice_date=date(2026, 10, 14),
+        supplier=Party(name="Sharma Electricals", gstin=gstin(), state_code="09"),
+        buyer=Party(
+            name="Verma Builders",
+            gstin=gstin("09XYZAB5678K1Z"),
+            state_code="09",
+            address_present=True,
+        ),
+        place_of_supply_state_code="09",
+        line_items=[
+            LineItem(
+                description='  +SUM(A1:A2), "LED"',
+                hsn_sac="8539",
+                quantity=Decimal("10"),
+                unit_rate=Decimal("100.00"),
+                taxable_value=Decimal("1000.00"),
+                gst_rate_pct=Decimal("18"),
+                cgst_amount=Decimal("90.00"),
+                sgst_amount=Decimal("90.00"),
+            )
+        ],
+        totals=InvoiceTotals(
+            taxable_value=Decimal("1000.00"),
+            cgst_total=Decimal("90.00"),
+            sgst_total=Decimal("90.00"),
+            grand_total=Decimal("1180.00"),
+        ),
+    )
+
+    validation = ValidationResponse(
+        status="validated",
+        gstr1_bucket="b2b",
+        fingerprint="fp-1",
+        issues=[],
+        confidence=[],
+        export_ready=True,
+        summary=ComplianceSummary(
+            headline="OK",
+            message="OK",
+            action_required=False,
+            issue_count=0,
+            error_count=0,
+            warning_count=0,
+        ),
+    )
+    artifact = ExportService().csv_export(crafted, validation)
+    rows = list(csv.reader(io.StringIO(artifact.content.decode("utf-8"))))
+    assert len(rows) == 2
+    assert rows[1][0] == '\'=HYPERLINK("http://evil","INV1")'
+    assert rows[1][7] == '\'  +SUM(A1:A2), "LED"'
+    assert rows[1][10] == "1000.00"
+    assert rows[1][21] == "1180.00"
+
+    client = TestClient(app)
+    business_id = sign_in(client)
+    own_invoice(monkeypatch, extraction, "inv-csv-safe", crafted, business_id)
+    stored = client.get("/api/invoices/inv-csv-safe").json()
+    assert stored["invoice_number"] == '=HYPERLINK("http://evil","INV1")'

@@ -34,6 +34,18 @@ class Settings(BaseModel):
         default_factory=lambda: os.getenv("AUTH_COOKIE_NAME", "billsetu_session")
     )
     auth_cookie_secure: bool = Field(default_factory=_secure_cookie_default)
+    auth_rate_limit_window_seconds: int = Field(
+        default_factory=lambda: int(os.getenv("AUTH_RATE_LIMIT_WINDOW_SECONDS", "300")),
+        gt=0,
+    )
+    auth_login_rate_limit_max_attempts: int = Field(
+        default_factory=lambda: int(os.getenv("AUTH_LOGIN_RATE_LIMIT_MAX_ATTEMPTS", "10")),
+        gt=0,
+    )
+    auth_register_rate_limit_max_attempts: int = Field(
+        default_factory=lambda: int(os.getenv("AUTH_REGISTER_RATE_LIMIT_MAX_ATTEMPTS", "5")),
+        gt=0,
+    )
     cors_allowed_origins: list[str] = Field(
         default_factory=lambda: [
             origin.strip()

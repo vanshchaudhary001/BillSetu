@@ -11,8 +11,8 @@ import { deriveInvoiceStatus, getBucket, getReadiness, invoiceInPeriod, runGSTCh
 import { demoInjectionInvoice, demoInvoice, normalizeDate, parseRegister, scanDocument, validateFile } from './lib/intake.js';
 import { deleteLocalDocument, loadLocalDocument, migrateLegacyRecords, readBusinessState, readLocalState, saveLocalDocument, writeBusinessState, writeLocalState } from './lib/storage.js';
 import { downloadBlob, makeCAWorkbook, makeGstr1Draft } from './lib/exports.js';
-import { ApiError, exportInvoiceCsv, exportInvoiceJson, extractDocument, getDocumentAudit, getDocumentContent, getInvoiceAudit, getInvoiceGstr1, healthCheck, listBusinesses, listDocuments, listInvoices, uploadDocument, validateInvoice } from './lib/api.js';
-import { mapBackendGstr1ToFrontendInvoice, mapBackendValidationToFrontendInvoice, mapCanonicalInvoiceToFrontendInvoice, markBackendGstr1Unavailable, mapServerInvoiceSummaryToFrontendInvoice, SERVER_VALIDATION_PENDING } from './lib/mappers.js';
+import { ApiError, confirmBackendInvoice, exportInvoiceCsv, exportInvoiceJson, extractDocument, getDocumentAudit, getDocumentContent, getInvoiceAudit, getInvoiceGstr1, healthCheck, listBusinesses, listDocuments, listInvoices, patchInvoice, uploadDocument, validateInvoice } from './lib/api.js';
+import { buildCanonicalPatchPayload, mapBackendGstr1ToFrontendInvoice, mapBackendReviewToFrontendInvoice, mapBackendValidationToFrontendInvoice, mapCanonicalInvoiceToFrontendInvoice, markBackendGstr1Unavailable, mapServerInvoiceSummaryToFrontendInvoice, SERVER_VALIDATION_PENDING } from './lib/mappers.js';
 import { useAuth, validateAuthForm } from './lib/auth.js';
 import './styles.css';
 import './app.css';
@@ -86,6 +86,168 @@ function validateBackendAuditEvents(events) {
   if (!validEvents) throw new Error('The backend returned an unexpected audit response.');
   return events;
 }
+
+export function cloneInvoiceDraft(invoice) {
+  if (!invoice || typeof invoice !== 'object') return null;
+  try {
+    return structuredClone(invoice);
+  } catch {
+    return JSON.parse(JSON.stringify(invoice));
+  }
+}
+
+export function createDraftSession(invoice) {
+  if (!invoice || typeof invoice !== 'object') return null;
+  return {
+    invoiceId: invoice.id || '',
+    base: cloneInvoiceDraft(invoice),
+    draft: cloneInvoiceDraft(invoice),
+    saving: false,
+    error: '',
+  };
+}
+
+export function updateDraftField(draft, key, value, profile = null) {
+  if (!draft || typeof draft !== 'object') return draft;
+  const next = cloneInvoiceDraft(draft);
+  if (key === 'supplier' || key === 'buyer' || key === 'totals') {
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const existing = next[key] && typeof next[key] === 'object' ? next[key] : {};
+      next[key] = { ...existing, ...cloneInvoiceDraft(value) };
+    } else {
+      next[key] = value;
+    }
+  } else if ((key === 'items' || key === 'line_items') && Array.isArray(value)) {
+    next[key] = value.map(item => (item && typeof item === 'object' ? cloneInvoiceDraft(item) : item));
+  } else {
+    next[key] = value;
+  }
+  next.confirmed = false;
+  if (['cgst', 'sgst', 'igst', 'cess'].includes(key)) {
+    next.taxHeadsCaptured = true;
+  }
+  if (
+    profile
+    && ['gstin', 'pos', 'posStateCode', 'amount', 'tax', 'totalWritten', 'party', 'buyerAddress', 'hsn', 'no', 'isoDate', 'bucket'].includes(key)
+  ) {
+    next.bucket = getBucket(next, profile);
+  }
+  return next;
+}
+
+const EDITABLE_LOCAL_KEYS = [
+  'no', 'isoDate', 'party', 'gstin', 'buyerAddress', 'pos', 'posStateCode',
+  'amount', 'tax', 'cgst', 'sgst', 'igst', 'cess', 'totalWritten', 'hsn',
+  'supplier', 'supplierGstin', 'supplierStateCode', 'buyer', 'totals', 'items', 'line_items', 'bucket',
+];
+
+export function hasUnsavedDraftChanges(draft, base) {
+  if (!draft || !base) return false;
+  if (draft.backendInvoiceId || base.backendInvoiceId) {
+    try {
+      if (Object.keys(buildCanonicalPatchPayload(draft, base)).length > 0) return true;
+    } catch {
+      return true;
+    }
+    return ['pos', 'buyerAddress', 'hsn', 'tax'].some(
+      field => String(draft[field] ?? '') !== String(base[field] ?? ''),
+    );
+  }
+  return EDITABLE_LOCAL_KEYS.some(
+    field => JSON.stringify(draft[field] ?? null) !== JSON.stringify(base[field] ?? null),
+  );
+}
+
+function extractApiDetail(detail) {
+  if (!detail) return '';
+  if (typeof detail === 'string') return detail.trim();
+  if (Array.isArray(detail)) {
+    return detail
+      .map(item => (item && typeof item === 'object' && item.msg ? `${Array.isArray(item.loc) ? item.loc.join('.') + ': ' : ''}${item.msg}` : String(item)))
+      .filter(Boolean)
+      .join('; ');
+  }
+  if (typeof detail === 'object' && typeof detail.message === 'string') return detail.message.trim();
+  return '';
+}
+
+export function formatPatchErrorMessage(error) {
+  const status = error?.status ?? 0;
+  const detail = extractApiDetail(error?.detail);
+  const withDetail = fallback => (detail ? `${fallback} (${detail})` : fallback);
+
+  if (status === 401) {
+    return withDetail('Your BillSetu session is not active. Sign in again to continue.');
+  }
+  if (status === 403) {
+    return withDetail('You do not have permission to edit this invoice in the active business.');
+  }
+  if (status === 404) {
+    return withDetail('The invoice could not be found on the backend.');
+  }
+  if (status === 409) {
+    return withDetail('This invoice cannot be saved because of a backend conflict or blocking validation state.');
+  }
+  if (status === 422) {
+    return withDetail('The backend rejected the invoice corrections. Check the edited fields and try again.');
+  }
+  if (status === 429) {
+    return withDetail('Too many save attempts. Wait a moment and try again.');
+  }
+  if (status >= 500 || status === 0) {
+    return withDetail('The backend encountered a server error while saving. Your draft has been kept—please try again.');
+  }
+  return detail || error?.message || 'Could not save invoice changes to the backend. Your draft has been kept.';
+}
+
+export async function saveBackendInvoiceDraft({
+  draft,
+  base,
+  patchFn = patchInvoice,
+  mapFn = mapBackendReviewToFrontendInvoice,
+}) {
+  const invoiceId = draft?.backendInvoiceId || base?.backendInvoiceId || '';
+  const patch = buildCanonicalPatchPayload(draft, base);
+  if (Object.keys(patch).length === 0) {
+    return { status: 'no_changes', savedInvoice: base, patch };
+  }
+  const response = await patchFn(invoiceId, patch);
+  const mapped = mapFn(base, response);
+  if (!mapped || typeof mapped !== 'object' || !(mapped.backendInvoiceId || mapped.id)) {
+    throw new Error('The backend returned an invalid invoice review response.');
+  }
+  return { status: 'saved', savedInvoice: mapped, patch, response };
+}
+
+export async function confirmBackendInvoiceRecord({
+  invoice,
+  confirmFn = confirmBackendInvoice,
+  mapFn = mapBackendReviewToFrontendInvoice,
+}) {
+  const invoiceId = invoice?.backendInvoiceId || '';
+  if (!invoiceId) {
+    throw new Error('An invoice ID is required to confirm the invoice on the backend.');
+  }
+  const response = await confirmFn(invoiceId);
+  const mapped = mapFn(invoice, response);
+  if (!mapped || typeof mapped !== 'object' || !(mapped.backendInvoiceId || mapped.id)) {
+    throw new Error('The backend returned an invalid invoice confirmation response.');
+  }
+  const isConfirmed = mapped.reviewStatus === 'confirmed' || Boolean(mapped.confirmedAt);
+  return {
+    confirmedInvoice: {
+      ...mapped,
+      confirmed: isConfirmed,
+      lastConfirmedAt: mapped.confirmedAt || (isConfirmed ? new Date().toISOString() : mapped.lastConfirmedAt || null),
+    },
+    response,
+  };
+}
+
+export function discardInvoiceDraft(base) {
+  return createDraftSession(base);
+}
+
 function Avatar({ children = 'B' }) { return <span className="avatar-v2">{children}</span>; }
 
 const SERVER_CACHE_KEY = 'invoices';
@@ -224,9 +386,30 @@ function Workspace({ user, business, onLogout, onSwitchBusiness, demoOnly = fals
   const backendGstr1Requests = useRef(new Set());
   const backendValidationRequests = useRef(new Set());
   const sourcePreviewRequests = useRef(new Set());
+  const savingDraftRef = useRef(false);
+  const [draftState, setDraftState] = useState(null);
   const activeInvoice = invoices.find(invoice => invoice.id === activeId);
+  const activeDraftSession = activeInvoice && draftState?.invoiceId === activeInvoice.id ? draftState : null;
+  const displayedInvoice = activeInvoice
+    ? activeDraftSession
+      ? {
+          ...activeDraftSession.draft,
+          fileUrl: activeInvoice.fileUrl ?? activeDraftSession.draft.fileUrl,
+          sourceMediaType: activeInvoice.sourceMediaType ?? activeDraftSession.draft.sourceMediaType,
+          sourcePreviewStatus: activeInvoice.sourcePreviewStatus ?? activeDraftSession.draft.sourcePreviewStatus,
+          sourcePreviewError: activeInvoice.sourcePreviewError ?? activeDraftSession.draft.sourcePreviewError,
+          backendValidation: activeInvoice.backendValidation ?? activeDraftSession.draft.backendValidation,
+          backendValidationStatus: activeInvoice.backendValidationStatus ?? activeDraftSession.draft.backendValidationStatus,
+          backendValidationError: activeInvoice.backendValidationError ?? activeDraftSession.draft.backendValidationError,
+          backendGstr1: activeInvoice.backendGstr1 ?? activeDraftSession.draft.backendGstr1,
+          backendGstr1Status: activeInvoice.backendGstr1Status ?? activeDraftSession.draft.backendGstr1Status,
+          backendGstr1Error: activeInvoice.backendGstr1Error ?? activeDraftSession.draft.backendGstr1Error,
+        }
+      : activeInvoice
+    : null;
+  const draftUnsaved = activeDraftSession ? hasUnsavedDraftChanges(activeDraftSession.draft, activeDraftSession.base) : false;
   const labels = preferences.language === 'hi' ? HI : EN;
-  const checks = activeInvoice ? invoiceFindings(activeInvoice, profile, invoices) : [];
+  const checks = displayedInvoice ? invoiceFindings(displayedInvoice, profile, invoices) : [];
   const periodInvoices = invoices.filter(item => invoiceInPeriod(item, profile.period));
   const periodOutward = periodInvoices.filter(item => item.direction !== 'purchase');
   const issueCount = invoices.filter(item => item.direction !== 'purchase' && (item.status !== 'ready' || !invoiceInPeriod(item, profile.period))).length;
@@ -433,7 +616,87 @@ function Workspace({ user, business, onLogout, onSwitchBusiness, demoOnly = fals
     if (patch.confirmed === false || !next.confirmed) next.status = deriveInvoiceStatus(runGSTChecks(next, profile, previous), false);
     return next;
   }));
-  const openInvoice = invoice => { setActiveId(invoice.id); setView('invoices'); };
+  const openInvoice = invoice => {
+    savingDraftRef.current = false;
+    setDraftState(createDraftSession(invoice));
+    setActiveId(invoice.id);
+    setView('invoices');
+  };
+  useEffect(() => {
+    if (!activeId || !activeInvoice) {
+      setDraftState(null);
+      savingDraftRef.current = false;
+      return;
+    }
+    setDraftState(current => (current?.invoiceId === activeInvoice.id ? current : createDraftSession(activeInvoice)));
+  }, [activeId, activeInvoice]);
+  const updateDraft = patchOrNext => {
+    if (!activeInvoice) return;
+    setDraftState(current => {
+      const session = current?.invoiceId === activeInvoice.id ? current : createDraftSession(activeInvoice);
+      const nextDraft = patchOrNext && typeof patchOrNext === 'object'
+        ? cloneInvoiceDraft({ ...session.draft, ...patchOrNext })
+        : session.draft;
+      return { ...session, draft: nextDraft, error: '' };
+    });
+  };
+  const saveDraft = async () => {
+    if (!activeInvoice || !activeDraftSession) return;
+    if (savingDraftRef.current || activeDraftSession.saving) return;
+    if (!activeDraftSession.draft?.backendInvoiceId) {
+      saveForLater(displayedInvoice);
+      setDraftState(createDraftSession(displayedInvoice));
+      return;
+    }
+    savingDraftRef.current = true;
+    setDraftState(current => (current ? { ...current, saving: true, error: '' } : current));
+    try {
+      const result = await saveBackendInvoiceDraft({
+        draft: activeDraftSession.draft,
+        base: activeDraftSession.base,
+      });
+      if (result.status === 'no_changes') {
+        setDraftState(current => (current ? { ...current, saving: false, error: '' } : current));
+        notify('No unsaved changes to save.');
+        return;
+      }
+      const savedInvoice = {
+        ...result.savedInvoice,
+        fileUrl: activeInvoice.fileUrl ?? result.savedInvoice.fileUrl,
+        sourceMediaType: activeInvoice.sourceMediaType ?? result.savedInvoice.sourceMediaType,
+        sourcePreviewStatus: activeInvoice.sourcePreviewStatus ?? result.savedInvoice.sourcePreviewStatus,
+        sourcePreviewError: activeInvoice.sourcePreviewError ?? result.savedInvoice.sourcePreviewError,
+      };
+      setInvoices(previous => previous.map(item => (
+        item.id === savedInvoice.id || item.id === activeInvoice.id ? savedInvoice : item
+      )));
+      setDraftState(createDraftSession(savedInvoice));
+      recordAction(savedInvoice, 'Saved invoice corrections', 'Changes saved to backend and synchronized.');
+      notify('Invoice changes saved to backend.');
+    } catch (error) {
+      const message = formatPatchErrorMessage(error);
+      setDraftState(current => (current ? { ...current, saving: false, error: message } : current));
+      notify(message, 'error');
+    } finally {
+      savingDraftRef.current = false;
+    }
+  };
+  const discardDraft = () => {
+    if (!activeDraftSession || activeDraftSession.saving) return;
+    if (hasUnsavedDraftChanges(activeDraftSession.draft, activeDraftSession.base)) {
+      if (!window.confirm('Discard unsaved changes and restore the latest saved invoice?')) return;
+    }
+    setDraftState(current => (current ? discardInvoiceDraft(current.base) : current));
+    notify('Unsaved draft changes discarded.');
+  };
+  const closeReviewModal = () => {
+    if (activeDraftSession?.saving) return;
+    if (activeDraftSession && hasUnsavedDraftChanges(activeDraftSession.draft, activeDraftSession.base)) {
+      if (!window.confirm('You have unsaved changes. Discard them and close?')) return;
+    }
+    setDraftState(null);
+    setActiveId('');
+  };
   const goTo = destination => { setView(destination); setQuery(''); if (destination === 'invoices') setFilter('all'); if (destination === 'attention') setFilter('attention'); };
   const changeFilingPeriod = period => {
     const nextProfile = { ...profile, period };
@@ -600,7 +863,7 @@ function Workspace({ user, business, onLogout, onSwitchBusiness, demoOnly = fals
     notify(sourceDeleted ? 'Record deleted from this browser.' : 'Record removed, but the browser could not remove its source file copy.', sourceDeleted ? 'success' : 'error');
   };
 
-  const confirmInvoice = invoice => {
+  const confirmInvoice = async invoice => {
     if (invoice.direction === 'purchase') { notify('Purchase bills stay outside the GSTR-1 draft. Their ITC eligibility is unverified.', 'error'); return false; }
     if (invoice.validationAuthority === 'backend'
       && (invoice.backendValidationStale
@@ -613,13 +876,43 @@ function Workspace({ user, business, onLogout, onSwitchBusiness, demoOnly = fals
     const blockers = currentChecks.filter(check => check.severity === 'error');
     if (blockers.length) { notify(`Resolve ${blockers.length} blocking check${blockers.length === 1 ? '' : 's'} before confirming.`, 'error'); return false; }
     const warnings = currentChecks.filter(check => check.severity === 'warning').map(check => check.label);
-    const confirmed = { ...invoice, confirmed: true, status: invoice.validationAuthority === 'backend' ? invoice.status : 'ready', issues: [], lastConfirmedAt: new Date().toISOString(), confirmedWarnings: warnings };
+    if (invoice.backendInvoiceId) {
+      if (savingDraftRef.current || activeDraftSession?.saving) return false;
+      savingDraftRef.current = true;
+      setDraftState(current => (current ? { ...current, saving: true, error: '' } : current));
+      try {
+        const { confirmedInvoice } = await confirmBackendInvoiceRecord({ invoice });
+        const syncedInvoice = {
+          ...confirmedInvoice,
+          confirmedWarnings: warnings,
+          fileUrl: activeInvoice?.fileUrl ?? confirmedInvoice.fileUrl,
+          sourceMediaType: activeInvoice?.sourceMediaType ?? confirmedInvoice.sourceMediaType,
+          sourcePreviewStatus: activeInvoice?.sourcePreviewStatus ?? confirmedInvoice.sourcePreviewStatus,
+          sourcePreviewError: activeInvoice?.sourcePreviewError ?? confirmedInvoice.sourcePreviewError,
+        };
+        setInvoices(previous => previous.map(item => (
+          item.id === syncedInvoice.id || item.id === invoice.id ? syncedInvoice : item
+        )));
+        recordAction(syncedInvoice, 'Confirmed by owner', warnings.length ? `Confirmed on backend with acknowledged advisory: ${warnings.join(', ')}` : 'Confirmed on backend; all blocking checks passed.');
+        setDraftState(null);
+        setActiveId('');
+        notify('Confirmed on BillSetu backend. This record is included in the review draft.');
+        return true;
+      } catch (error) {
+        const detail = extractApiDetail(error?.detail);
+        const message = detail ? `${error?.message || 'Could not confirm invoice on backend.'} (${detail})` : (error?.message || 'Could not confirm invoice on backend.');
+        setDraftState(current => (current ? { ...current, saving: false, error: message } : current));
+        notify(message, 'error');
+        return false;
+      } finally {
+        savingDraftRef.current = false;
+      }
+    }
+    const confirmed = { ...invoice, confirmed: true, status: 'ready', issues: [], lastConfirmedAt: new Date().toISOString(), confirmedWarnings: warnings };
     updateInvoice(invoice.id, confirmed);
     recordAction(invoice, 'Confirmed by owner', warnings.length ? `Confirmed with acknowledged advisory: ${warnings.join(', ')}` : 'All blocking checks passed.');
     setActiveId('');
-    notify(invoice.validationAuthority === 'backend'
-      ? 'Owner confirmation saved locally. Backend record is unchanged.'
-      : 'Confirmed. This record is included in the review draft.');
+    notify('Confirmed. This record is included in the review draft.');
     return true;
   };
   const saveForLater = invoice => {
@@ -650,8 +943,12 @@ function Workspace({ user, business, onLogout, onSwitchBusiness, demoOnly = fals
     const ruleId = finding.ruleId || finding.id.split('-')[0];
     const patch = ruleId === 'R01' && finding.field === 'gstin' && gstinChecksumValid(finding.suggestedFix) ? { gstin: finding.suggestedFix } : ruleId === 'R03' ? { totalWritten: Number(invoice.amount || 0) + Number(invoice.tax || 0) } : ruleId === 'R10' ? { bucket: finding.suggestedFix } : null;
     if (!patch) { notify('Check the source bill before applying this correction.', 'error'); return; }
-    const corrected = { ...invoice, ...patch, status: 'review', confirmed: false };
-    updateInvoice(invoice.id, corrected);
+    if (activeDraftSession?.invoiceId === invoice.id) {
+      updateDraft({ ...patch, confirmed: false });
+    } else {
+      const corrected = { ...invoice, ...patch, status: 'review', confirmed: false };
+      updateInvoice(invoice.id, corrected);
+    }
     recordAction(invoice, 'Applied suggested correction', `${finding.label}: ${Object.values(patch).join(', ')}`);
     notify('Suggestion applied. Review the updated value before confirming.');
   };
@@ -875,7 +1172,7 @@ function Workspace({ user, business, onLogout, onSwitchBusiness, demoOnly = fals
       <input ref={fileInput} type="file" className="hidden-input" accept="image/jpeg,image/png,image/webp,application/pdf,.csv,.xlsx" multiple onChange={handleFileChange}/>
     </main>
 
-    {activeInvoice&&<ReviewModal invoice={activeInvoice} profile={profile} invoices={invoices} findings={checks} language={preferences.language} onClose={()=>setActiveId('')} onSave={saveForLater} onConfirm={()=>confirmInvoice(activeInvoice)} onEscalate={()=>escalateInvoice(activeInvoice)} onApply={finding=>applySuggestedFix(activeInvoice,finding)} onUpdate={patch=>updateInvoice(activeInvoice.id,patch)} onAudit={(action,details)=>recordAction(activeInvoice,action,details)}/>}
+    {displayedInvoice&&<ReviewModal invoice={displayedInvoice} profile={profile} invoices={invoices} findings={checks} language={preferences.language} hasUnsavedChanges={draftUnsaved} saving={Boolean(activeDraftSession?.saving)} draftError={activeDraftSession?.error||''} onClose={closeReviewModal} onSave={saveDraft} onDiscard={discardDraft} onConfirm={()=>confirmInvoice(displayedInvoice)} onEscalate={()=>escalateInvoice(displayedInvoice)} onApply={finding=>applySuggestedFix(displayedInvoice,finding)} onUpdate={updateDraft} onAudit={(action,details)=>recordAction(displayedInvoice,action,details)}/>}
     {manualOpen&&<ManualEntry onClose={()=>setManualOpen(false)} onSave={invoice=>{const enriched={...invoice,supplier:profile.name,supplierGstin:profile.gstin,supplierStateCode:profile.gstin.slice(0,2),supplierAddress:profile.address,bucket:getBucket(invoice,profile)};const findings=runGSTChecks(enriched,profile,invoices);enriched.findings=findings;enriched.status=deriveInvoiceStatus(findings,false);enriched.issues=findings.filter(item=>['error','warning'].includes(item.severity)).map(item=>item.label);setInvoices(prev=>[enriched,...prev]);setManualOpen(false);setActiveId(enriched.id);setView('invoices');recordAction(enriched,'Created manual record','Entered using the guided form.');notify('Bill added. Review checks before confirming.');}}/>}
     {notice&&<div className={`toast-v2 ${notice.startsWith('error|')?'error':''}`} role="status"><CheckCircle2 size={18}/><span>{notice.split('|').slice(1).join('|')}</span><button onClick={()=>setNotice('')}><X size={15}/></button></div>}
   </div>;
@@ -1001,7 +1298,7 @@ function SettingsView({ profile,draft,setDraft,editing,setEditing,saveProfile,pr
 }
 function FormField({label,value,disabled,onChange,type='text'}) { return <label className="form-field-v2"><span>{label}</span><input type={type} value={value??''} disabled={disabled} onChange={event=>onChange(event.target.value)}/></label>; }
 
-function ReviewModal({ invoice,profile,invoices,findings,language,onClose,onSave,onConfirm,onEscalate,onApply,onUpdate,onAudit }) {
+function ReviewModal({ invoice,profile,invoices,findings,language,hasUnsavedChanges=false,saving=false,draftError='',onClose,onSave,onDiscard,onConfirm,onEscalate,onApply,onUpdate,onAudit }) {
   const [tab,setTab]=useState('review');
   const hasBackendRecord=Boolean(invoice.backendInvoiceId||invoice.backendDocumentId);
   const backendSourceMissing=hasBackendRecord&&!invoice.backendDocumentId;
@@ -1044,7 +1341,7 @@ function ReviewModal({ invoice,profile,invoices,findings,language,onClose,onSave
         : current);
     }).then(()=>auditRequests.current.delete(backendAuditKey));
   },[tab,invoice.validationAuthority,invoice.backendDocumentId,invoice.backendInvoiceId,backendAuditKey]);
-  const patch = (key,value) => { setAdvisoryAck(false);const next={...invoice,[key]:value,confirmed:false};if(['cgst','sgst','igst','cess'].includes(key))next.taxHeadsCaptured=true;if(['gstin','pos','posStateCode','amount','tax','totalWritten','party','buyerAddress','hsn','no','isoDate','bucket'].includes(key))next.bucket=getBucket(next,profile);onUpdate(next); };
+  const patch = (key,value) => { setAdvisoryAck(false);onUpdate(updateDraftField(invoice,key,value,profile)); };
   const repair = suggestGSTINRepairs(invoice.gstin)[0];
   const blockers=findings.filter(item=>item.severity==='error');
   const advisories=findings.filter(item=>item.severity==='warning');
@@ -1056,7 +1353,7 @@ function ReviewModal({ invoice,profile,invoices,findings,language,onClose,onSave
   const applyTotal=()=>{patch('totalWritten',Number(invoice.amount||0)+Number(invoice.tax||0));onAudit('Applied arithmetic suggestion','Grand total set to taxable value plus tax.');};
   return <div className="modal-overlay-v2" onMouseDown={event=>event.target===event.currentTarget&&onClose()}><section className="review-modal-v2" role="dialog" aria-modal="true" aria-labelledby="review-heading"><header className="review-top-v2"><button className="back-button-v2" onClick={onClose}><ArrowLeft size={16}/> Back to records</button><span className="local-pill-v2"><HardDrive size={13}/> {invoice.validationAuthority==='backend'?'BACKEND VALIDATION':'LOCAL REVIEW'}</span><button className="icon-v2" onClick={onClose} aria-label="Close review"><X size={19}/></button></header><div className="review-body-v2"><div className="review-heading-v2"><div><span className="eyebrow-v2">{invoice.kind?.toUpperCase()||'INVOICE'} · {fmtDate(invoice.isoDate||invoice.date)}</span><h2 id="review-heading">{invoice.no}</h2><p>{invoice.source} <span>·</span> {invoice.source === 'Manual entry' ? 'Entered manually' : <>Capture signal: <b className={invoice.confidence<60?'confidence-low-v2':''}>{invoice.confidence ?? 0}%</b></>}</p></div><span className={`status-v2 ${invoice.status}`}><i/>{statusName(invoice.status)}</span></div><div className="review-tabs-v2"><button className={tab==='review'?'active':''} onClick={()=>setTab('review')}>Review & fix <i>{blockers.length+advisories.length}</i></button><button className={tab==='checks'?'active':''} onClick={()=>setTab('checks')}>{invoice.validationAuthority==='backend'?'Backend result':'12 checks'} <i>{invoice.validationAuthority==='backend'?findings.length:`${findings.filter(item=>item.severity==='pass').length}/12`}</i></button><button className={tab==='history'?'active':''} onClick={()=>setTab('history')}>Source & evidence</button></div>
     {tab==='review'&&<div className="review-columns-v2"><aside className="source-pane-v2"><div className="source-heading-v2"><FileText size={17}/><div><b>Original bill</b><small>Compare each extracted value to this source</small></div></div><div className="source-canvas-v2">{invoice.fileUrl?(invoice.sourceMediaType==='application/pdf'||invoice.kind==='PDF invoice'?<iframe src={invoice.fileUrl} title="Uploaded invoice PDF"/>:<img src={invoice.fileUrl} alt="Uploaded invoice"/>):hasBackendRecord?<div role={invoice.sourcePreviewStatus==='unavailable'||backendSourceMissing?'alert':'status'}>{invoice.sourcePreviewStatus==='unavailable'?`Original source unavailable: ${invoice.sourcePreviewError||'The backend document could not be retrieved.'}`:backendSourceMissing?'Original source document is unavailable.':'Loading original source document…'}</div>:<div className="demo-invoice-v2"><div className="demo-invoice-brand">{invoice.supplier||profile.name}<small>TAX INVOICE</small></div><hr/><p>Invoice no. <b>{invoice.no}</b></p><p>Invoice date <b>{fmtDate(invoice.isoDate||invoice.date)}</b></p><p>Buyer GSTIN <b className={gstinChecksumValid(invoice.gstin)?'':'bad-text-v2'}>{invoice.gstin}</b></p><hr/><p>Taxable value <b>{money(invoice.amount)}</b></p><p>Tax <b>{money(invoice.tax)}</b></p><p className="paper-total-v2">Total on bill <b>{money(invoice.totalWritten)}</b></p></div>}</div><p className="source-caption-v2">{invoice.fileUrl?invoice.sourceMediaType?'Source retrieved from backend document storage.':'Uploaded source is shown from local browser storage.':hasBackendRecord?backendSourceMissing?'Original source document is unavailable.':'Source preview uses the backend document reference.':'Synthetic or register-only record. No bill image was supplied.'}</p><button className="source-open-v2" disabled={!invoice.fileUrl} onClick={()=>window.open(invoice.fileUrl,'_blank','noopener,noreferrer')}>Open source in new tab <ArrowRight size={14}/></button></aside>
-    <section className="fields-pane-v2"><div className="pane-title-v2"><div><h3>Check the details</h3><p>Correct a field if it does not match the bill.</p>{hasBackendRecord&&<p className="small-note-v2" role="note">Local review draft — backend record is unchanged. Validation, GSTR-1 and exports still use backend data.</p>}</div><span className={`confidence-badge-v2 ${invoice.confidence>=85?'high':invoice.confidence>=60?'medium':'low'}`}>{invoice.source==='Manual entry'?'MANUAL ENTRY':`${invoice.confidence>=85?'HIGH':invoice.confidence>=60?'CHECK':'LOW'} CAPTURE SIGNAL`}</span></div><div className="review-form-v2"><FormField label="Invoice number" value={invoice.no} onChange={value=>patch('no',value)}/><FormField label="Invoice date" type="date" value={invoice.isoDate||''} onChange={value=>patch('isoDate',value)}/><FormField label="Customer / buyer" value={invoice.party} onChange={value=>patch('party',value)}/><div className="form-field-v2"><span>Buyer GSTIN</span><input className={!gstinChecksumValid(invoice.gstin)&&invoice.gstin!=='Unregistered'?'input-error-v2':''} value={invoice.gstin} onChange={event=>patch('gstin',event.target.value.toUpperCase())}/>{repair&&<button className="inline-suggestion-v2" onClick={()=>{patch('gstin',repair);onAudit('Applied GSTIN suggestion',`${invoice.gstin} → ${repair}`);}}><Sparkles size={13}/> Suggested checksum match: {repair} · Use</button>}</div><FormField label="Buyer address (when required)" value={invoice.buyerAddress||''} onChange={value=>patch('buyerAddress',value)}/><label className="form-field-v2"><span>Place of supply</span><select value={invoice.posStateCode||stateCodeFor(invoice.pos)||''} onChange={event=>{setAdvisoryAck(false);const code=event.target.value;onUpdate({...invoice,posStateCode:code,pos:STATE_CODES[code]||'',confirmed:false,bucket:getBucket({...invoice,posStateCode:code,pos:STATE_CODES[code]||''},profile)});}}><option value="">Choose state</option>{Object.entries(STATE_CODES).map(([code,state])=><option key={code} value={code}>{code} · {state}</option>)}</select></label><FormField label="Taxable value (₹)" type="number" value={invoice.amount} onChange={value=>patch('amount',Number(value))}/><FormField label="Total tax (₹)" type="number" value={invoice.tax} onChange={value=>patch('tax',Number(value))}/><FormField label="CGST (₹)" type="number" value={invoice.cgst??''} onChange={value=>patch('cgst',Number(value))}/><FormField label="SGST (₹)" type="number" value={invoice.sgst??''} onChange={value=>patch('sgst',Number(value))}/><FormField label="IGST (₹)" type="number" value={invoice.igst??''} onChange={value=>patch('igst',Number(value))}/><FormField label="Cess (₹)" type="number" value={invoice.cess??''} onChange={value=>patch('cess',Number(value))}/><FormField label="Grand total on bill (₹)" type="number" value={invoice.totalWritten} onChange={value=>patch('totalWritten',Number(value))}/><FormField label="HSN / SAC" value={invoice.hsn||''} onChange={value=>patch('hsn',value)}/></div><div className="math-strip-v2"><span>Expected total <b>{money(Number(invoice.amount||0)+Number(invoice.tax||0))}</b></span><b className={Math.abs(Number(invoice.totalWritten||0)-Number(invoice.amount||0)-Number(invoice.tax||0))>1?'math-error-v2':'math-ok-v2'}>{Math.abs(Number(invoice.totalWritten||0)-Number(invoice.amount||0)-Number(invoice.tax||0))>1?`${money(Math.abs(Number(invoice.totalWritten||0)-Number(invoice.amount||0)-Number(invoice.tax||0)))} difference`:'Total matches'}</b>{Math.abs(Number(invoice.totalWritten||0)-Number(invoice.amount||0)-Number(invoice.tax||0))>1&&<button onClick={applyTotal}>Use calculated total</button>}</div><div className="fix-list-v2"><h4>What needs a look</h4>{findings.filter(item=>item.severity==='error'||item.severity==='warning').map(finding=><div className={`finding-v2 ${finding.severity}`} key={finding.id}><span>{finding.severity==='error'?<CircleAlert size={17}/>:<HelpCircle size={17}/>}</span><div><b>{finding.label}</b><p>{language==='hi'?`${finding.message} इसे बिल/CA से जाँचें।`:finding.message}</p><small>{finding.suggestedFix?`Suggested next step: ${finding.suggestedFix}`:'Verify this with the original bill.'}</small></div>{finding.suggestedFix&&((finding.id==='R01'&&finding.field==='gstin'&&gstinChecksumValid(finding.suggestedFix))||finding.id==='R03'||finding.id==='R10')&&<button onClick={()=>{setAdvisoryAck(false);onApply(finding);}}>Apply</button>}</div>)}{!findings.some(item=>item.severity==='error'||item.severity==='warning')&&<div className="all-clear-v2"><CheckCircle2 size={18}/> No blocking findings. Your confirmation is still required.</div>}</div>{advisories.length>0&&<label className="advisory-ack-v2"><input type="checkbox" checked={advisoryAck} onChange={event=>setAdvisoryAck(event.target.checked)}/><span>I checked the advisory against the bill and accept responsibility for confirming this record.</span></label>}</section></div>}
+    <section className="fields-pane-v2"><div className="pane-title-v2"><div><h3>Check the details</h3><p>Correct a field if it does not match the bill.</p>{hasBackendRecord&&<p className="small-note-v2" role="note">{hasUnsavedChanges?'Unsaved draft — changes stay isolated until you Save to the backend.':'Synced with backend record. Edits remain an isolated draft until saved.'}</p>}</div><span className={`confidence-badge-v2 ${invoice.confidence>=85?'high':invoice.confidence>=60?'medium':'low'}`}>{invoice.source==='Manual entry'?'MANUAL ENTRY':`${invoice.confidence>=85?'HIGH':invoice.confidence>=60?'CHECK':'LOW'} CAPTURE SIGNAL`}</span></div>{draftError&&<div className="error-banner" role="alert"><span>{draftError}</span></div>}<div className="review-form-v2"><FormField label="Invoice number" value={invoice.no} onChange={value=>patch('no',value)}/><FormField label="Invoice date" type="date" value={invoice.isoDate||''} onChange={value=>patch('isoDate',value)}/><FormField label="Customer / buyer" value={invoice.party} onChange={value=>patch('party',value)}/><div className="form-field-v2"><span>Buyer GSTIN</span><input className={!gstinChecksumValid(invoice.gstin)&&invoice.gstin!=='Unregistered'?'input-error-v2':''} value={invoice.gstin} onChange={event=>patch('gstin',event.target.value.toUpperCase())}/>{repair&&<button className="inline-suggestion-v2" onClick={()=>{patch('gstin',repair);onAudit('Applied GSTIN suggestion',`${invoice.gstin} → ${repair}`);}}><Sparkles size={13}/> Suggested checksum match: {repair} · Use</button>}</div><FormField label="Buyer address (when required)" value={invoice.buyerAddress||''} onChange={value=>patch('buyerAddress',value)}/><label className="form-field-v2"><span>Place of supply</span><select value={invoice.posStateCode||stateCodeFor(invoice.pos)||''} onChange={event=>{setAdvisoryAck(false);const code=event.target.value;onUpdate({...invoice,posStateCode:code,pos:STATE_CODES[code]||'',confirmed:false,bucket:getBucket({...invoice,posStateCode:code,pos:STATE_CODES[code]||''},profile)});}}><option value="">Choose state</option>{Object.entries(STATE_CODES).map(([code,state])=><option key={code} value={code}>{code} · {state}</option>)}</select></label><FormField label="Taxable value (₹)" type="number" value={invoice.amount} onChange={value=>patch('amount',Number(value))}/><FormField label="Total tax (₹)" type="number" value={invoice.tax} onChange={value=>patch('tax',Number(value))}/><FormField label="CGST (₹)" type="number" value={invoice.cgst??''} onChange={value=>patch('cgst',Number(value))}/><FormField label="SGST (₹)" type="number" value={invoice.sgst??''} onChange={value=>patch('sgst',Number(value))}/><FormField label="IGST (₹)" type="number" value={invoice.igst??''} onChange={value=>patch('igst',Number(value))}/><FormField label="Cess (₹)" type="number" value={invoice.cess??''} onChange={value=>patch('cess',Number(value))}/><FormField label="Grand total on bill (₹)" type="number" value={invoice.totalWritten} onChange={value=>patch('totalWritten',Number(value))}/><FormField label="HSN / SAC" value={invoice.hsn||''} onChange={value=>patch('hsn',value)}/></div><div className="math-strip-v2"><span>Expected total <b>{money(Number(invoice.amount||0)+Number(invoice.tax||0))}</b></span><b className={Math.abs(Number(invoice.totalWritten||0)-Number(invoice.amount||0)-Number(invoice.tax||0))>1?'math-error-v2':'math-ok-v2'}>{Math.abs(Number(invoice.totalWritten||0)-Number(invoice.amount||0)-Number(invoice.tax||0))>1?`${money(Math.abs(Number(invoice.totalWritten||0)-Number(invoice.amount||0)-Number(invoice.tax||0)))} difference`:'Total matches'}</b>{Math.abs(Number(invoice.totalWritten||0)-Number(invoice.amount||0)-Number(invoice.tax||0))>1&&<button onClick={applyTotal}>Use calculated total</button>}</div><div className="fix-list-v2"><h4>What needs a look</h4>{findings.filter(item=>item.severity==='error'||item.severity==='warning').map(finding=><div className={`finding-v2 ${finding.severity}`} key={finding.id}><span>{finding.severity==='error'?<CircleAlert size={17}/>:<HelpCircle size={17}/>}</span><div><b>{finding.label}</b><p>{language==='hi'?`${finding.message} इसे बिल/CA से जाँचें।`:finding.message}</p><small>{finding.suggestedFix?`Suggested next step: ${finding.suggestedFix}`:'Verify this with the original bill.'}</small></div>{finding.suggestedFix&&((finding.id==='R01'&&finding.field==='gstin'&&gstinChecksumValid(finding.suggestedFix))||finding.id==='R03'||finding.id==='R10')&&<button onClick={()=>{setAdvisoryAck(false);onApply(finding);}}>Apply</button>}</div>)}{!findings.some(item=>item.severity==='error'||item.severity==='warning')&&<div className="all-clear-v2"><CheckCircle2 size={18}/> No blocking findings. Your confirmation is still required.</div>}</div>{advisories.length>0&&<label className="advisory-ack-v2"><input type="checkbox" checked={advisoryAck} onChange={event=>setAdvisoryAck(event.target.checked)}/><span>I checked the advisory against the bill and accept responsibility for confirming this record.</span></label>}</section></div>}
     {tab==='checks'&&<div className="checks-pane-v2"><div className="checks-summary-v2"><ShieldCheck size={20}/><div><b>{blockers.length?`${blockers.length} blocking item${blockers.length===1?'':'s'}`:advisories.length?`${advisories.length} advisory item${advisories.length===1?'':'s'}`:'No blocking findings'}</b><small>{invoice.validationAuthority==='backend'
       ? invoice.backendValidation
         ? `${invoice.backendValidation.summary.headline}: ${invoice.backendValidation.summary.message}${invoice.backendValidationStale?' The result is for the persisted backend invoice; local edits have not been validated by the backend.':''}`
@@ -1080,7 +1377,7 @@ function ReviewModal({ invoice,profile,invoices,findings,language,onClose,onSave
               : <p>The backend returned no audit events for this record.</p>}
       </section>}
       <h3>Source evidence & limitations</h3><p><b>Original file:</b> {invoice.source}</p><p><b>Capture signal:</b> {invoice.source === 'Manual entry' ? 'Entered manually' : `${invoice.confidence}% OCR clarity estimate; not a calibrated probability.`}</p><p><b>Extracted text:</b></p><pre>{invoice.rawText||'No OCR text is available for this manually entered or synthetic record.'}</pre><p>Text from a document is treated only as data. Instructions printed inside bills are never executed. Any suspicious instruction-like text is quarantined by R12.</p></div>}
-    </div><footer className="review-footer-v2"><div className="review-disclaimer-v2"><ShieldCheck size={16}/><span>Draft preparation only · Active GSTIN, legal classification and ITC require separate verification.</span></div><div className="review-footer-actions-v2"><button className="button-v2 secondary-v2" onClick={()=>onSave(invoice)}>Save for later</button><button className="button-v2 secondary-v2" onClick={onEscalate}>Flag for CA</button>{invoice.direction==='purchase'?<span className="purchase-note-v2">Purchase record · ITC unverified · outside GSTR-1</span>:<button className="button-v2 primary-v2" disabled={!canConfirm} onClick={onConfirm}><CheckCheck size={16}/>{confirmLabel}</button>}</div></footer></section></div>;
+    </div><footer className="review-footer-v2"><div className="review-disclaimer-v2"><ShieldCheck size={16}/><span>Draft preparation only · Active GSTIN, legal classification and ITC require separate verification.</span></div><div className="review-footer-actions-v2"><button className="button-v2 secondary-v2" disabled={!hasUnsavedChanges||saving} onClick={onDiscard}>Discard</button><button className="button-v2 secondary-v2" disabled={saving} onClick={()=>onSave(invoice)}>{saving?'Saving…':invoice.backendInvoiceId?'Save changes':'Save for later'}</button><button className="button-v2 secondary-v2" disabled={saving} onClick={onEscalate}>Flag for CA</button>{invoice.direction==='purchase'?<span className="purchase-note-v2">Purchase record · ITC unverified · outside GSTR-1</span>:<button className="button-v2 primary-v2" disabled={!canConfirm||saving} onClick={onConfirm}><CheckCheck size={16}/>{confirmLabel}</button>}</div></footer></section></div>;
 }
 
 function ManualEntry({ onClose,onSave }) { const [data,setData]=useState({no:'',party:'',gstin:'Unregistered',isoDate:'',amount:'',tax:'',totalWritten:'',posStateCode:'',buyerAddress:'',hsn:'',bucket:'Review'}); const update=(key,value)=>setData(prev=>({...prev,[key]:value})); return <div className="modal-overlay-v2" onMouseDown={event=>event.target===event.currentTarget&&onClose()}><form className="manual-modal-v2" onSubmit={event=>{event.preventDefault();const state=STATE_CODES[data.posStateCode]||'';onSave(makeInvoice({...data,party:data.party||'Buyer to confirm',amount:Number(data.amount)||0,tax:Number(data.tax)||0,totalWritten:Number(data.totalWritten)||Number(data.amount||0)+Number(data.tax||0),pos:state,status:'review',issues:['New manual record — review each field'],confidence:null,isoDate:data.isoDate,date:data.isoDate,source:'Manual entry',kind:'Tax invoice',items:[],cgst:0,sgst:0,igst:0,taxHeadsCaptured:false}));}}><header><span><Plus size={18}/> New bill</span><button type="button" className="icon-v2" onClick={onClose}><X size={18}/></button></header><p>Enter the main details from the source bill. You can correct them in the review step.</p><div className="manual-fields-v2"><FormField label="Invoice number" value={data.no} onChange={value=>update('no',value)}/><FormField label="Invoice date" type="date" value={data.isoDate} onChange={value=>update('isoDate',value)}/><FormField label="Customer / buyer" value={data.party} onChange={value=>update('party',value)}/><FormField label="Buyer GSTIN or Unregistered" value={data.gstin} onChange={value=>update('gstin',value.toUpperCase())}/><FormField label="Taxable value (₹)" type="number" value={data.amount} onChange={value=>update('amount',value)}/><FormField label="Total tax (₹)" type="number" value={data.tax} onChange={value=>update('tax',value)}/><FormField label="Grand total on bill (₹)" type="number" value={data.totalWritten} onChange={value=>update('totalWritten',value)}/><label className="form-field-v2"><span>Place of supply</span><select value={data.posStateCode} onChange={event=>update('posStateCode',event.target.value)}><option value="">Choose state</option>{Object.entries(STATE_CODES).map(([code,state])=><option key={code} value={code}>{code} · {state}</option>)}</select></label></div><footer><button type="button" className="button-v2 secondary-v2" onClick={onClose}>Cancel</button><button className="button-v2 primary-v2" type="submit"><Check size={16}/> Add and review</button></footer></form></div>; }

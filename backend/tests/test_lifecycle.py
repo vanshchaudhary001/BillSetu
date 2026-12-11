@@ -253,7 +253,7 @@ def test_quarantined_document_cannot_be_extracted(wired):
     document = wired.client.get(f"/api/documents/{document_id}").json()
     assert document["status"] == "quarantined"
     assert document["invoice_id"] is None
-    assert wired.extraction.invoices == {}
+    assert wired.extraction.list_owned(wired.business_id) == []
 
     events = wired.client.get(f"/api/documents/{document_id}/audit").json()
     assert [event["event_type"] for event in events] == [
@@ -289,7 +289,7 @@ def test_gemini_failure_returns_503_without_success_audit(wired):
         "extraction_failed",
     ]
     assert "extraction_completed" not in [event["event_type"] for event in events]
-    assert wired.extraction.invoices == {}
+    assert wired.extraction.list_owned(wired.business_id) == []
     assert wired.client.get(f"/api/documents/{record['document_id']}").json()["status"] == "uploaded"
 
 
@@ -316,16 +316,16 @@ def test_malformed_gemini_payload_returns_503(wired, monkeypatch):
 
     assert response.status_code == 503
     assert "Gemini extraction failed" in response.json()["detail"]
-    assert wired.extraction.invoices == {}
+    assert wired.extraction.list_owned(wired.business_id) == []
 
 
 def test_persistence_failure_does_not_record_success(wired, monkeypatch):
     record = upload_png(wired)
 
-    def fail_persistence() -> None:
+    def fail_persistence(**kwargs) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr(wired.extraction, "_persist_invoices", fail_persistence)
+    monkeypatch.setattr(wired.extraction._store, "save_extracted_invoice_and_mark_document", fail_persistence)
 
     with pytest.raises(OSError):
         wired.extraction.extract(record["document_id"])

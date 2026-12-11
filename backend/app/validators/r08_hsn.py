@@ -1,10 +1,12 @@
+from decimal import Decimal
+
 from app.schemas.invoice import CanonicalInvoice
 from app.schemas.validation import ValidationIssue
-from app.validators.common import issue
+from app.validators.common import issue, to_decimal
 
 
 def validate(invoice: CanonicalInvoice, annual_turnover: str) -> list[ValidationIssue]:
-    required = 6 if float(annual_turnover) > 50000000 else 4
+    required = 6 if to_decimal(annual_turnover) > Decimal("50000000") else 4
     b2b = bool(invoice.buyer.gstin)
     results = []
     for index, line in enumerate(invoice.line_items):

@@ -86,8 +86,9 @@ class AuthStore:
 
     @contextmanager
     def _connection(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self._database_path, timeout=10)
+        connection = sqlite3.connect(self._database_path, timeout=30.0)
         connection.row_factory = sqlite3.Row
+        connection.execute("PRAGMA busy_timeout = 30000")
         connection.execute("PRAGMA foreign_keys = ON")
         try:
             yield connection
@@ -100,6 +101,7 @@ class AuthStore:
 
     def _initialize(self) -> None:
         with self._connection() as connection:
+            connection.execute("PRAGMA journal_mode = WAL")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS users (
@@ -421,6 +423,17 @@ class AuthStore:
                 (revoked_at, session_id_hash),
             )
 
+    def prune_expired_sessions(self, now: str | None = None) -> int:
+        """Delete expired sessions (`expires_at <= now`) without touching active sessions."""
+        cutoff = now or timestamp(utc_now())
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                "DELETE FROM sessions WHERE expires_at <= ?",
+                (cutoff,),
+            )
+            return int(cursor.rowcount)
+
     def get_business(self, business_id: str) -> BusinessRecord | None:
         with self._connection() as connection:
             row = connection.execute(
@@ -571,6 +584,7 @@ class AuthService:
             role="owner",
             created_at=current_timestamp,
         )
+        self._store.prune_expired_sessions(current_timestamp)
         self._store.create_user_business_and_session(
             user,
             business,
@@ -597,6 +611,8 @@ class AuthService:
             raise InvalidCredentialsError
 
         current_time = utc_now()
+        current_timestamp = timestamp(current_time)
+        self._store.prune_expired_sessions(current_timestamp)
         session_token = generate_session_token()
         active_business_id = None
         memberships = self._store.list_memberships_for_user(user.id)
@@ -631,6 +647,9 @@ class AuthService:
             hash_session_token(session_token),
             timestamp(utc_now()),
         )
+
+    def prune_expired_sessions(self) -> int:
+        return self._store.prune_expired_sessions(timestamp(utc_now()))
 
     def logout(self, session_token: str | None) -> None:
         if session_token:

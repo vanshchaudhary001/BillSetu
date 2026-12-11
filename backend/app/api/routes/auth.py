@@ -2,16 +2,40 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 
 from app.api.dependencies import get_auth_service, get_current_user
 from app.core.config import settings
+from app.core.rate_limit import SlidingWindowRateLimiter
 from app.schemas.auth import CredentialsRequest, LogoutResponse, UserResponse
 from app.services.auth_service import (
     AuthService,
     DuplicateEmailError,
     InvalidCredentialsError,
     UserRecord,
+    normalize_email,
 )
 
 
 router = APIRouter(prefix="/auth", tags=["authentication"])
+auth_rate_limiter = SlidingWindowRateLimiter()
+
+
+def _client_ip(request: Request) -> str:
+    """Use direct peer address only; do not trust unverified forwarding headers."""
+    if request.client and request.client.host:
+        return request.client.host
+    return "unknown"
+
+
+def _enforce_rate_limit(keys: tuple[str, ...], *, limit: int) -> None:
+    allowed, retry_after = auth_rate_limiter.check_and_record(
+        keys,
+        limit=limit,
+        window_seconds=settings.auth_rate_limit_window_seconds,
+    )
+    if not allowed:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many attempts. Try again later.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 def public_user(user: UserRecord) -> UserResponse:
@@ -43,6 +67,10 @@ def register(
     response: Response,
     service: AuthService = Depends(get_auth_service),
 ) -> UserResponse:
+    _enforce_rate_limit(
+        (f"register:ip:{_client_ip(request)}",),
+        limit=settings.auth_register_rate_limit_max_attempts,
+    )
     try:
         user, token = service.register(
             payload.email,
@@ -65,6 +93,12 @@ def login(
     response: Response,
     service: AuthService = Depends(get_auth_service),
 ) -> UserResponse:
+    ip = _client_ip(request)
+    email_key = normalize_email(payload.email)
+    _enforce_rate_limit(
+        (f"login:ip:{ip}", f"login:email:{email_key}"),
+        limit=settings.auth_login_rate_limit_max_attempts,
+    )
     try:
         user, token = service.login(
             payload.email,

@@ -31,6 +31,7 @@ from app.services.audit_service import AuditService
 from app.services.document_service import DocumentService
 from app.services.extraction_service import ExtractionService
 from app.services.validation_engine import ValidationEngine
+from app.storage import migrate_persistent_storage
 from app.validators.r01_gstin import _checksum
 
 INVOICE_READ_PATHS = ["", "/audit", "/gstr1", "/export/json", "/export/csv"]
@@ -302,7 +303,10 @@ def test_cross_business_document_access_is_not_found(api, suffix):
 
 def test_cross_business_mutations_are_not_found(api):
     record = upload_and_extract(api)
-    invoices_before = (api.data_dir / "invoices.json").read_text(encoding="utf-8")
+    with sqlite3.connect(api.data_dir / "records.sqlite3") as conn:
+        invoices_before = conn.execute(
+            "SELECT invoice_id, business_id, payload_json FROM invoices ORDER BY invoice_id"
+        ).fetchall()
     sign_out(api)
     api.sign_in(api.client, "other@example.com")
 
@@ -312,7 +316,11 @@ def test_cross_business_mutations_are_not_found(api):
     assert extract.status_code == 404
     assert validate.status_code == 404
     # Nothing was written for the other business.
-    assert (api.data_dir / "invoices.json").read_text(encoding="utf-8") == invoices_before
+    with sqlite3.connect(api.data_dir / "records.sqlite3") as conn:
+        invoices_after = conn.execute(
+            "SELECT invoice_id, business_id, payload_json FROM invoices ORDER BY invoice_id"
+        ).fetchall()
+    assert invoices_after == invoices_before
 
 
 def test_cross_business_listings_stay_empty(api):
@@ -418,7 +426,8 @@ def write_legacy_records(data_dir, documents: DocumentService) -> None:
 @pytest.fixture
 def api_with_legacy_records(api, monkeypatch):
     write_legacy_records(api.data_dir, api.documents)
-    # Fresh services so the records are read back from disk rather than memory.
+    migrate_persistent_storage(api.data_dir)
+    # Fresh services so the records are read back from SQLite rather than memory.
     audit = AuditService()
     documents = DocumentService(audit=audit)
     extraction = ExtractionService(
@@ -491,21 +500,25 @@ def test_legacy_records_remain_intact_on_disk(api_with_legacy_records):
 
     import json  # local: only this test inspects raw files
 
-    invoices = json.loads((api.data_dir / "invoices.json").read_text(encoding="utf-8"))
-    assert invoices["records"]["inv-legacy"]["business_id"] is None
-    assert (
-        invoices["records"]["inv-legacy"]["invoice"]["invoice_number"]
-        == "SH/26-27/0041"
-    )
+    with sqlite3.connect(api.data_dir / "records.sqlite3") as conn:
+        conn.row_factory = sqlite3.Row
+        inv_row = conn.execute(
+            "SELECT business_id, payload_json FROM invoices WHERE invoice_id = ?",
+            ("inv-legacy",),
+        ).fetchone()
+        doc_row = conn.execute(
+            "SELECT business_id FROM documents WHERE document_id = ?",
+            ("doc-legacy",),
+        ).fetchone()
+    assert inv_row is not None and inv_row["business_id"] is None
+    assert json.loads(inv_row["payload_json"])["invoice_number"] == "SH/26-27/0041"
+    assert doc_row is not None and doc_row["business_id"] is None
 
-    documents = json.loads(
-        (api.data_dir / "documents.json").read_text(encoding="utf-8")
-    )
-    assert documents["doc-legacy"]["record"]["business_id"] is None
-
-    events = json.loads(
-        (api.data_dir / "audit_events.json").read_text(encoding="utf-8")
-    )
+    with sqlite3.connect(api.data_dir / "audit_events.sqlite3") as conn:
+        conn.row_factory = sqlite3.Row
+        events = conn.execute(
+            "SELECT event_id, business_id FROM audit_events ORDER BY seq ASC"
+        ).fetchall()
     legacy_events = [event for event in events if event["event_id"] == "event-legacy"]
     assert legacy_events and legacy_events[0]["business_id"] is None
 
@@ -630,19 +643,26 @@ def test_records_from_two_businesses_stay_separate_end_to_end(api):
     assert record_a["business_id"] == business_a
     assert record_b["business_id"] == business_b
 
-    invoices = json.loads((api.data_dir / "invoices.json").read_text(encoding="utf-8"))
-    assert invoices["records"][record_a["invoice_id"]]["business_id"] == business_a
-    assert invoices["records"][record_b["invoice_id"]]["business_id"] == business_b
+    with sqlite3.connect(api.data_dir / "records.sqlite3") as conn:
+        conn.row_factory = sqlite3.Row
+        inv_map = {
+            r["invoice_id"]: r["business_id"]
+            for r in conn.execute("SELECT invoice_id, business_id FROM invoices").fetchall()
+        }
+        doc_map = {
+            r["document_id"]: r["business_id"]
+            for r in conn.execute("SELECT document_id, business_id FROM documents").fetchall()
+        }
+    assert inv_map[record_a["invoice_id"]] == business_a
+    assert inv_map[record_b["invoice_id"]] == business_b
+    assert doc_map[record_a["document_id"]] == business_a
+    assert doc_map[record_b["document_id"]] == business_b
 
-    documents = json.loads(
-        (api.data_dir / "documents.json").read_text(encoding="utf-8")
-    )
-    assert documents[record_a["document_id"]]["record"]["business_id"] == business_a
-    assert documents[record_b["document_id"]]["record"]["business_id"] == business_b
-
-    events = json.loads(
-        (api.data_dir / "audit_events.json").read_text(encoding="utf-8")
-    )
+    with sqlite3.connect(api.data_dir / "audit_events.sqlite3") as conn:
+        conn.row_factory = sqlite3.Row
+        events = conn.execute(
+            "SELECT business_id, document_id FROM audit_events ORDER BY seq ASC"
+        ).fetchall()
     events_a = [event for event in events if event["business_id"] == business_a]
     events_b = [event for event in events if event["business_id"] == business_b]
     assert events_a and events_b

@@ -1,4 +1,5 @@
 from datetime import date
+from decimal import Decimal
 
 from app.schemas.invoice import CanonicalInvoice
 from app.schemas.validation import ValidationIssue
@@ -14,7 +15,7 @@ def validate(invoice: CanonicalInvoice) -> list[ValidationIssue]:
     for index, line in enumerate(invoice.line_items):
         if not line.description:
             results.append(issue("R07", "error", f"line_items[{index}].description", "Line item description is required.", "लाइन आइटम का विवरण जरूरी है।"))
-    if not invoice.buyer.gstin and invoice.totals.taxable_value >= 50000:
+    if not invoice.buyer.gstin and invoice.totals.taxable_value >= Decimal("50000"):
         if not invoice.buyer.name:
             results.append(issue("R07", "error", "buyer.name", "Buyer name is required for a high-value unregistered B2C supply.", "उच्च-मूल्य B2C सप्लाई के लिए खरीदार का नाम जरूरी है।"))
         if not invoice.buyer.address_present or not invoice.buyer.state_code:

@@ -1,14 +1,22 @@
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi.testclient import TestClient
 
 from app.api.dependencies import _auth_service
+from app.api.routes import auth as auth_routes
 from app.core.config import Settings, settings
+from app.core.rate_limit import SlidingWindowRateLimiter
 from app.core.security import hash_password, hash_session_token, verify_password
 from app.main import app
-from app.services.auth_service import AuthService, AuthStore
+from app.services.auth_service import (
+    AuthService,
+    AuthStore,
+    BusinessRecord,
+    MembershipRecord,
+    UserRecord,
+)
 
 
 AUTH_COOKIE = "billsetu_session"
@@ -254,3 +262,221 @@ def test_existing_invoice_and_document_routes_require_authentication(client):
 
     assert invoice_response.status_code != 401
     assert document_response.status_code == 401
+
+
+def test_auth_store_enables_wal_and_busy_timeout_on_every_connection(tmp_path):
+    db_path = tmp_path / "auth.sqlite3"
+    store = AuthStore(str(db_path))
+
+    with store._connection() as conn:
+        journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+        busy_timeout = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        foreign_keys = conn.execute("PRAGMA foreign_keys").fetchone()[0]
+
+    assert str(journal_mode).lower() == "wal"
+    assert int(busy_timeout) == 30000
+    assert int(foreign_keys) == 1
+
+
+def test_auth_store_prunes_only_expired_sessions_and_is_idempotent(tmp_path):
+    db_path = tmp_path / "auth.sqlite3"
+    store = AuthStore(str(db_path))
+    now = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+    now_iso = now.isoformat(timespec="microseconds")
+    expired_iso = (now - timedelta(seconds=1)).isoformat(timespec="microseconds")
+    active_iso = (now + timedelta(seconds=3600)).isoformat(timespec="microseconds")
+
+    user = UserRecord(
+        id="u1",
+        email="owner@example.com",
+        password_hash=hash_password("correct horse battery"),
+        created_at=now_iso,
+        updated_at=now_iso,
+        is_active=True,
+    )
+    biz = BusinessRecord(
+        id="b1",
+        name="My Business",
+        created_at=now_iso,
+        updated_at=now_iso,
+        is_active=True,
+    )
+    mem = MembershipRecord(
+        id="m1",
+        user_id="u1",
+        business_id="b1",
+        role="owner",
+        created_at=now_iso,
+    )
+    store.create_user_business_and_session(
+        user,
+        biz,
+        mem,
+        hash_session_token("expired-token"),
+        expired_iso,
+        None,
+        "b1",
+    )
+    store.create_session(
+        "u1",
+        hash_session_token("active-token"),
+        now_iso,
+        active_iso,
+        None,
+        "b1",
+    )
+
+    assert store.prune_expired_sessions(now_iso) == 1
+    assert store.prune_expired_sessions(now_iso) == 0
+
+    assert store.get_user_for_session(hash_session_token("expired-token"), now_iso) is None
+    assert store.get_user_for_session(hash_session_token("active-token"), now_iso) is not None
+    assert store.get_business("b1") is not None
+
+
+def test_legacy_auth_db_migrates_safely_with_wal(tmp_path):
+    db_path = tmp_path / "legacy_auth.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE users (
+            id TEXT PRIMARY KEY,
+            email TEXT NOT NULL UNIQUE,
+            password_hash TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            is_active INTEGER NOT NULL CHECK (is_active IN (0, 1))
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE sessions (
+            session_id_hash TEXT PRIMARY KEY,
+            user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            created_at TEXT NOT NULL,
+            expires_at TEXT NOT NULL,
+            revoked_at TEXT
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = AuthStore(str(db_path))
+    with store._connection() as c:
+        cols = {row["name"] for row in c.execute("PRAGMA table_info(sessions)").fetchall()}
+        mode = c.execute("PRAGMA journal_mode").fetchone()[0]
+    assert "active_business_id" in cols
+    assert str(mode).lower() == "wal"
+
+
+def test_sliding_window_rate_limiter_window_expiry_and_bounded_eviction():
+    clock_now = [100.0]
+    limiter = SlidingWindowRateLimiter(clock=lambda: clock_now[0], max_keys=2)
+
+    assert limiter.check_and_record(("k1",), limit=2, window_seconds=60) == (True, 0)
+    assert limiter.check_and_record(("k1",), limit=2, window_seconds=60) == (True, 0)
+    allowed, retry_after = limiter.check_and_record(("k1",), limit=2, window_seconds=60)
+    assert allowed is False
+    assert retry_after == 60
+
+    clock_now[0] = 161.0
+    assert limiter.check_and_record(("k1",), limit=2, window_seconds=60) == (True, 0)
+
+    assert limiter.check_and_record(("k2",), limit=2, window_seconds=60) == (True, 0)
+    assert limiter.check_and_record(("k3",), limit=2, window_seconds=60) == (True, 0)
+    assert len(limiter._buckets) <= 2
+
+
+@pytest.fixture
+def rate_limited_client(monkeypatch, tmp_path):
+    clock_now = [1000.0]
+    limiter = SlidingWindowRateLimiter(clock=lambda: clock_now[0])
+    monkeypatch.setattr(auth_routes, "auth_rate_limiter", limiter)
+    monkeypatch.setattr(settings, "auth_database_path", str(tmp_path / "auth.sqlite3"))
+    monkeypatch.setattr(settings, "auth_session_ttl_seconds", 3600)
+    monkeypatch.setattr(settings, "auth_cookie_secure", False)
+    monkeypatch.setattr(settings, "auth_rate_limit_window_seconds", 120)
+    monkeypatch.setattr(settings, "auth_login_rate_limit_max_attempts", 3)
+    monkeypatch.setattr(settings, "auth_register_rate_limit_max_attempts", 2)
+    _auth_service.cache_clear()
+    with TestClient(app) as test_client:
+        yield test_client, clock_now
+    _auth_service.cache_clear()
+
+
+def test_login_rate_limiting_normalizes_email_prevents_enumeration_and_recovers(
+    rate_limited_client,
+):
+    test_client, clock_now = rate_limited_client
+
+    reg = test_client.post(
+        "/api/auth/register",
+        json={"email": "real@example.com", "password": "correct horse battery"},
+    )
+    assert reg.status_code == 201
+
+    for variant in ("real@example.com", " REAL@EXAMPLE.COM ", "Real@Example.com"):
+        r = test_client.post(
+            "/api/auth/login",
+            json={"email": variant, "password": "wrong password"},
+        )
+        assert r.status_code == 401
+
+    blocked_real = test_client.post(
+        "/api/auth/login",
+        json={"email": "real@example.com", "password": "correct horse battery"},
+    )
+    assert blocked_real.status_code == 429
+    assert int(blocked_real.headers["Retry-After"]) >= 1
+
+    blocked_unknown = test_client.post(
+        "/api/auth/login",
+        json={"email": "unknown@example.com", "password": "wrong password"},
+    )
+    assert blocked_unknown.status_code == 429
+    assert blocked_unknown.json() == blocked_real.json()
+
+    clock_now[0] += 121.0
+    ok = test_client.post(
+        "/api/auth/login",
+        json={"email": "real@example.com", "password": "correct horse battery"},
+    )
+    assert ok.status_code == 200
+    assert test_client.cookies.get("billsetu_session")
+
+
+def test_registration_rate_limiting_enforces_429_and_recovers(rate_limited_client):
+    test_client, clock_now = rate_limited_client
+
+    for idx in range(2):
+        res = test_client.post(
+            "/api/auth/register",
+            json={"email": f"user{idx}@example.com", "password": "correct horse battery"},
+        )
+        assert res.status_code == 201
+
+    blocked = test_client.post(
+        "/api/auth/register",
+        json={"email": "user2@example.com", "password": "correct horse battery"},
+    )
+    assert blocked.status_code == 429
+    assert int(blocked.headers["Retry-After"]) >= 1
+
+    clock_now[0] += 121.0
+    ok = test_client.post(
+        "/api/auth/register",
+        json={"email": "user2@example.com", "password": "correct horse battery"},
+    )
+    assert ok.status_code == 201
+    assert test_client.cookies.get("billsetu_session")
+
+
+def test_rate_limit_settings_reject_non_positive_values():
+    with pytest.raises(ValueError):
+        Settings(auth_rate_limit_window_seconds=0)
+    with pytest.raises(ValueError):
+        Settings(auth_login_rate_limit_max_attempts=0)
+    with pytest.raises(ValueError):
+        Settings(auth_register_rate_limit_max_attempts=-1)

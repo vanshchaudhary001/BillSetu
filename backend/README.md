@@ -12,6 +12,8 @@ pip install -r requirements.txt
 uvicorn app.main:app --reload
 ```
 
+> **Single-worker requirement:** `uvicorn app.main:app --reload` is for local development only and does not govern production worker counts. Production deployments using local SQLite/filesystem storage **must run with a single worker** (`--workers 1`) until cross-process startup migration locking is implemented.
+
 Backend: `http://localhost:8000` (or `http://127.0.0.1:8000`). Open `http://localhost:8000/docs` for the frontend-facing OpenAPI contract. Run tests with:
 
 ```powershell

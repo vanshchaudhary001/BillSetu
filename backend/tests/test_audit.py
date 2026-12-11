@@ -1,4 +1,7 @@
 import asyncio
+import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from decimal import Decimal
 from io import BytesIO
@@ -15,10 +18,11 @@ from app.api.routes.documents import extraction
 from app.core.config import settings
 from app.main import app
 from app.schemas.invoice import CanonicalInvoice, InvoiceTotals, LineItem, Party
-from app.services.audit_service import AuditService
+from app.services.audit_service import AuditIntegrityError, AuditService
 from app.services.document_service import DocumentService
 from app.services.extraction_service import ExtractionService
 from app.services.validation_engine import ValidationEngine
+from app.storage.migrations import migrate_audit_json_to_sqlite, migrate_persistent_storage
 from app.validators.r01_gstin import _checksum
 from tests.conftest import own_invoice
 
@@ -96,7 +100,8 @@ def test_record_creates_uuid_and_utc_timestamp(audit, tmp_path):
     assert UUID(event.event_id)
     assert event.created_at.tzinfo is not None
     assert event.created_at.utcoffset() == timedelta(0)
-    assert (tmp_path / "audit_events.json").exists()
+    assert (tmp_path / "audit_events.sqlite3").exists()
+    assert not (tmp_path / "audit_events.json").exists()
 
 
 def test_events_survive_service_reload(audit):
@@ -331,3 +336,221 @@ def test_unknown_document_audit_returns_404(sign_in):
 
     assert response.status_code == 404
     assert response.json() == {"detail": "Document not found"}
+
+
+def _raw_rows(db_path):
+    with sqlite3.connect(db_path) as conn:
+        conn.row_factory = sqlite3.Row
+        return conn.execute(
+            "SELECT seq, event_id, previous_hash, event_hash, business_id, message FROM audit_events ORDER BY seq ASC"
+        ).fetchall()
+
+
+def test_append_multiple_events_builds_valid_sha256_hash_chain(audit, tmp_path):
+    e1 = audit.record(
+        event_type="document_uploaded",
+        status="completed",
+        message="first",
+        document_id="doc-1",
+        business_id="biz-1",
+    )
+    e2 = audit.record(
+        event_type="security_checked",
+        status="completed",
+        message="second",
+        document_id="doc-1",
+        business_id="biz-1",
+    )
+    e3 = audit.record(
+        event_type="extraction_started",
+        status="started",
+        message="third",
+        document_id="doc-1",
+        business_id="biz-1",
+    )
+
+    rows = _raw_rows(tmp_path / "audit_events.sqlite3")
+    assert [r["event_id"] for r in rows] == [e1.event_id, e2.event_id, e3.event_id]
+    assert [r["seq"] for r in rows] == [1, 2, 3]
+    assert rows[0]["previous_hash"] == ""
+    assert rows[1]["previous_hash"] == rows[0]["event_hash"]
+    assert rows[2]["previous_hash"] == rows[1]["event_hash"]
+    assert len(rows[0]["event_hash"]) == 64
+
+    status = audit.verify_chain()
+    assert status.valid is True
+    assert status.event_count == 3
+    assert status.head_hash == rows[2]["event_hash"]
+
+
+def test_sqlite_triggers_reject_update_and_delete(audit, tmp_path):
+    audit.record(
+        event_type="document_uploaded",
+        status="completed",
+        message="immutable",
+        document_id="doc-1",
+        business_id="biz-1",
+    )
+    db_path = tmp_path / "audit_events.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("UPDATE audit_events SET message = 'tampered' WHERE seq = 1")
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute("DELETE FROM audit_events WHERE seq = 1")
+
+
+def test_detects_modified_event_in_chain(audit, tmp_path):
+    audit.record(event_type="document_uploaded", status="completed", message="one", document_id="doc-1", business_id="biz-1")
+    audit.record(event_type="security_checked", status="completed", message="two", document_id="doc-1", business_id="biz-1")
+
+    db_path = tmp_path / "audit_events.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP TRIGGER audit_events_no_update")
+        conn.execute("UPDATE audit_events SET message = 'tampered' WHERE seq = 1")
+
+    status = audit.verify_chain()
+    assert status.valid is False
+    assert status.broken_seq == 1
+    with pytest.raises(AuditIntegrityError):
+        audit.list_for_document("doc-1", "biz-1")
+
+
+def test_detects_deleted_event_in_chain(audit, tmp_path):
+    audit.record(event_type="document_uploaded", status="completed", message="one", document_id="doc-1", business_id="biz-1")
+    audit.record(event_type="security_checked", status="completed", message="two", document_id="doc-1", business_id="biz-1")
+    audit.record(event_type="extraction_started", status="started", message="three", document_id="doc-1", business_id="biz-1")
+
+    db_path = tmp_path / "audit_events.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP TRIGGER audit_events_no_delete")
+        conn.execute("DELETE FROM audit_events WHERE seq = 2")
+
+    status = audit.verify_chain()
+    assert status.valid is False
+    assert status.broken_seq == 3
+    with pytest.raises(AuditIntegrityError):
+        audit.list_for_business("biz-1")
+
+
+def test_detects_reordered_events_in_chain(audit, tmp_path):
+    audit.record(event_type="document_uploaded", status="completed", message="one", document_id="doc-1", business_id="biz-1")
+    audit.record(event_type="security_checked", status="completed", message="two", document_id="doc-1", business_id="biz-1")
+
+    db_path = tmp_path / "audit_events.sqlite3"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("DROP TRIGGER audit_events_no_update")
+        conn.execute("UPDATE audit_events SET seq = 99 WHERE seq = 1")
+        conn.execute("UPDATE audit_events SET seq = 1 WHERE seq = 2")
+        conn.execute("UPDATE audit_events SET seq = 2 WHERE seq = 99")
+
+    status = audit.verify_chain()
+    assert status.valid is False
+    assert status.broken_seq == 1
+
+
+def test_concurrent_appends_preserve_valid_chain(audit):
+    def worker(idx: int) -> str:
+        event = audit.record(
+            event_type="document_uploaded",
+            status="completed",
+            message=f"concurrent-{idx}",
+            document_id=f"doc-{idx}",
+            business_id=f"biz-{idx % 2}",
+        )
+        return event.event_id
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        ids = list(pool.map(worker, range(24)))
+
+    assert len(set(ids)) == 24
+    status = audit.verify_chain()
+    assert status.valid is True
+    assert status.event_count == 24
+
+
+def test_business_isolation_in_audit_queries(audit):
+    audit.record(event_type="document_uploaded", status="completed", message="legacy", document_id="doc-1", business_id=None)
+    audit.record(event_type="document_uploaded", status="completed", message="biz-a", document_id="doc-1", business_id="biz-a")
+    audit.record(event_type="document_uploaded", status="completed", message="biz-b", document_id="doc-1", business_id="biz-b")
+
+    assert [e.message for e in audit.list_for_document("doc-1", "biz-a")] == ["biz-a"]
+    assert [e.message for e in audit.list_for_document("doc-1", "biz-b")] == ["biz-b"]
+    assert [e.message for e in audit.list_for_document("doc-1", None)] == ["legacy"]
+    assert [e.message for e in audit.list_for_business("biz-a")] == ["biz-a"]
+    assert audit.list_for_business("") == []
+
+
+def test_interrupted_migration_recovery_and_idempotency(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "storage_root", str(tmp_path / "private-documents"))
+    json_path = tmp_path / "audit_events.json"
+    db_path = tmp_path / "audit_events.sqlite3"
+    legacy_events = [
+        {
+            "event_id": "evt-legacy-1",
+            "document_id": "doc-legacy",
+            "invoice_id": None,
+            "event_type": "document_uploaded",
+            "status": "completed",
+            "message": "Legacy upload",
+            "created_at": "2026-10-01T10:00:00+00:00",
+            "metadata": {"source": "json"},
+        },
+        {
+            "event_id": "evt-owned-2",
+            "document_id": "doc-owned",
+            "invoice_id": "inv-owned",
+            "event_type": "extraction_completed",
+            "status": "completed",
+            "message": "Owned extraction",
+            "created_at": "2026-10-02T10:00:00+00:00",
+            "business_id": "biz-a",
+            "metadata": {},
+        },
+    ]
+    # Simulate an interrupted prior run where only the first event reached SQLite
+    # before the process crashed and audit_events.json still remains on disk.
+    AuditService(database_path=db_path)
+    with sqlite3.connect(db_path) as conn:
+        from app.services.audit_service import compute_event_hash
+        h1 = compute_event_hash(
+            seq=1,
+            event_id="evt-legacy-1",
+            document_id="doc-legacy",
+            invoice_id=None,
+            event_type="document_uploaded",
+            status="completed",
+            message="Legacy upload",
+            created_at="2026-10-01T10:00:00+00:00",
+            business_id=None,
+            metadata={"source": "json"},
+            previous_hash="",
+        )
+        conn.execute(
+            """
+            INSERT INTO audit_events (
+                seq, event_id, document_id, invoice_id, event_type, status,
+                message, created_at, business_id, metadata_json, previous_hash, event_hash
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                1, "evt-legacy-1", "doc-legacy", None, "document_uploaded", "completed",
+                "Legacy upload", "2026-10-01T10:00:00+00:00", None, '{"source":"json"}', "", h1
+            ),
+        )
+    json_path.write_text(json.dumps(legacy_events), encoding="utf-8")
+
+    assert migrate_audit_json_to_sqlite(json_path, db_path) is True
+    assert not json_path.exists()
+    assert (tmp_path / "audit_events.json.pre-sqlite.bak").exists()
+
+    # Second run is a no-op.
+    assert migrate_audit_json_to_sqlite(json_path, db_path) is False
+    report = migrate_persistent_storage(tmp_path)
+    assert report.applied is False
+
+    restarted = AuditService()
+    status = restarted.verify_chain()
+    assert status.valid is True
+    assert status.event_count == 2
+    assert [e.event_id for e in restarted.list_for_document("doc-legacy", None)] == ["evt-legacy-1"]
+    assert restarted.list_for_business("biz-a")[0].event_id == "evt-owned-2"

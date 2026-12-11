@@ -32,6 +32,12 @@ async function request(path, options = {}) {
   if (!response.ok) {
     const isInvoiceValidation = path.startsWith('/api/invoices/') && path.endsWith('/validate');
     const isInvoiceGstr1 = path.startsWith('/api/invoices/') && path.endsWith('/gstr1');
+    const isInvoiceConfirm = path.startsWith('/api/invoices/') && path.endsWith('/confirm');
+    const isInvoicePatch = path.startsWith('/api/invoices/') && options.method === 'PATCH';
+    const isInvoiceDetail = path.startsWith('/api/invoices/')
+      && (!options.method || options.method === 'GET')
+      && !isInvoiceGstr1
+      && !path.endsWith('/audit');
     const detail = typeof payload === 'object' && payload?.detail
       ? payload.detail
       : typeof payload === 'string'
@@ -45,13 +51,20 @@ async function request(path, options = {}) {
         ? 'The extracted invoice could not be found for backend validation.'
         : isInvoiceGstr1
           ? 'The extracted invoice could not be found for backend GSTR-1.'
-          : 'The uploaded document could not be found by the backend.',
-      409: 'This document requires review and was quarantined by the backend.',
+          : (isInvoiceConfirm || isInvoicePatch || isInvoiceDetail)
+            ? 'The invoice could not be found on the backend.'
+            : 'The uploaded document could not be found by the backend.',
+      409: isInvoiceConfirm
+        ? 'This invoice still has blocking validation errors and cannot be confirmed.'
+        : 'This document requires review and was quarantined by the backend.',
       422: isInvoiceValidation
         ? 'The backend rejected the validation request.'
         : isInvoiceGstr1
           ? 'The backend could not produce a GSTR-1 record for this invoice.'
-          : 'The backend rejected this document.',
+          : isInvoicePatch
+            ? 'The backend rejected the invoice correction.'
+            : 'The backend rejected this document.',
+      429: 'Too many attempts. Wait a moment and try again.',
       503: isInvoiceValidation
         ? 'The backend validation service is unavailable.'
         : isInvoiceGstr1
@@ -308,6 +321,32 @@ export async function getDocumentContent(documentId) {
 export async function validateInvoice(invoiceId) {
   if (!invoiceId) throw new ApiError('The backend did not return an invoice ID for validation.', 422);
   return request(`/api/invoices/${encodeURIComponent(invoiceId)}/validate`, {
+    method: 'POST',
+  });
+}
+
+export async function getInvoice(invoiceId) {
+  if (!invoiceId) throw new ApiError('An invoice ID is required to load the invoice.', 422);
+  return request(`/api/invoices/${encodeURIComponent(invoiceId)}`, {
+    method: 'GET',
+  });
+}
+
+export async function patchInvoice(invoiceId, patch) {
+  if (!invoiceId) throw new ApiError('An invoice ID is required to save invoice corrections.', 422);
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new ApiError('Invoice corrections must be provided as an object.', 422);
+  }
+  return request(`/api/invoices/${encodeURIComponent(invoiceId)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(patch),
+  });
+}
+
+export async function confirmBackendInvoice(invoiceId) {
+  if (!invoiceId) throw new ApiError('An invoice ID is required to confirm the invoice.', 422);
+  return request(`/api/invoices/${encodeURIComponent(invoiceId)}/confirm`, {
     method: 'POST',
   });
 }

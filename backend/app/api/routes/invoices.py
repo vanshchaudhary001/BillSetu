@@ -2,19 +2,25 @@ from collections.abc import Callable
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 
-from app.api.dependencies import get_active_business
+from app.api.dependencies import get_active_business, get_current_user
 from app.api.routes.documents import audit, extraction
 from app.schemas.audit import AuditEvent
 from app.schemas.gstr1 import GSTR1Record
-from app.schemas.invoice import CanonicalInvoice, InvoiceSummary
+from app.schemas.invoice import (
+    CanonicalInvoice,
+    InvoicePatchRequest,
+    InvoiceReviewResponse,
+    InvoiceSummary,
+)
 from app.schemas.validation import ValidationResponse
-from app.services.audit_service import record_safely
-from app.services.auth_service import BusinessRecord
+from app.services.audit_service import AuditIntegrityError, record_safely
+from app.services.auth_service import BusinessRecord, UserRecord
 from app.services.export_service import (
     ExportArtifact,
     ExportNotReadyError,
     ExportService,
 )
+from app.services.extraction_service import InvoiceConfirmationBlockedError
 from app.services.gstr1_service import GSTR1Service
 
 router = APIRouter(prefix="/invoices", tags=["invoices"])
@@ -78,6 +84,52 @@ def get_invoice(
     return owned_invoice(invoice_id, business)
 
 
+@router.patch("/{invoice_id}", response_model=InvoiceReviewResponse)
+def patch_invoice(
+    invoice_id: str,
+    payload: InvoicePatchRequest,
+    business: BusinessRecord = Depends(get_active_business),
+) -> InvoiceReviewResponse:
+    try:
+        state = extraction.update_owned(invoice_id, business.id, payload)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=INVOICE_NOT_FOUND) from error
+    except ValueError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    return InvoiceReviewResponse(
+        invoice_id=state.invoice_id,
+        invoice=state.invoice,
+        validation=state.validation.model_dump(mode="json") if state.validation else {},
+        review_status=state.review_status,
+        confirmed_at=state.confirmed_at,
+        confirmed_by_user_id=state.confirmed_by_user_id,
+        validated_at=state.validated_at,
+    )
+
+
+@router.post("/{invoice_id}/confirm", response_model=InvoiceReviewResponse)
+def confirm_invoice(
+    invoice_id: str,
+    business: BusinessRecord = Depends(get_active_business),
+    user: UserRecord = Depends(get_current_user),
+) -> InvoiceReviewResponse:
+    try:
+        state = extraction.confirm_owned(invoice_id, business.id, user.id)
+    except KeyError as error:
+        raise HTTPException(status_code=404, detail=INVOICE_NOT_FOUND) from error
+    except InvoiceConfirmationBlockedError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
+    return InvoiceReviewResponse(
+        invoice_id=state.invoice_id,
+        invoice=state.invoice,
+        validation=state.validation.model_dump(mode="json") if state.validation else {},
+        review_status=state.review_status,
+        confirmed_at=state.confirmed_at,
+        confirmed_by_user_id=state.confirmed_by_user_id,
+        validated_at=state.validated_at,
+    )
+
+
 @router.get("/{invoice_id}/gstr1", response_model=GSTR1Record)
 def get_invoice_gstr1(
     invoice_id: str,
@@ -114,7 +166,13 @@ def get_invoice_audit(
     business: BusinessRecord = Depends(get_active_business),
 ) -> list[AuditEvent]:
     owned_invoice(invoice_id, business)
-    return audit.list_for_invoice(invoice_id, business_id=business.id)
+    extraction.recover_pending_audit_events(business_id=business.id)
+    try:
+        return audit.list_for_invoice(invoice_id, business_id=business.id)
+    except AuditIntegrityError as error:
+        raise HTTPException(
+            status_code=500, detail="Audit log integrity check failed"
+        ) from error
 
 
 def _export_response(
@@ -124,9 +182,11 @@ def _export_response(
     event_type: str,
     export_format: str,
 ) -> Response:
-    invoice = owned_invoice(invoice_id, business)
-
-    validation = extraction.validator.validate(invoice)
+    state = extraction._store.get_owned_invoice_state(invoice_id, business.id)
+    if state is None:
+        raise HTTPException(status_code=404, detail=INVOICE_NOT_FOUND)
+    invoice = state.invoice
+    validation = state.validation or extraction.validator.validate(invoice)
 
     try:
         artifact = builder(invoice, validation)

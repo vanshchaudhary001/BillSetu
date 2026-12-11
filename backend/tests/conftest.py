@@ -5,6 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.api.dependencies import _auth_service
+from app.api.routes.auth import auth_rate_limiter
 from app.core.config import settings
 from app.schemas.invoice import CanonicalInvoice, InvoiceTotals, LineItem, Party
 from app.validators.r01_gstin import _checksum
@@ -14,6 +15,13 @@ SIGN_IN_PASSWORD = "correct horse battery"
 
 def valid_gstin(prefix: str = "09ABCDE1234F1Z") -> str:
     return prefix + _checksum(prefix)
+
+
+@pytest.fixture(autouse=True)
+def reset_auth_rate_limiter():
+    auth_rate_limiter.reset()
+    yield
+    auth_rate_limiter.reset()
 
 
 @pytest.fixture
@@ -64,5 +72,6 @@ def own_invoice(monkeypatch, extraction, invoice_id: str, invoice, business_id: 
     extraction is what records ownership. The owning business has to be declared
     as well, or the business-scoped lookup treats the record as unowned.
     """
-    monkeypatch.setitem(extraction.invoices, invoice_id, invoice)
-    monkeypatch.setitem(extraction._invoice_business, invoice_id, business_id)
+    with extraction._store.connection(write=True) as conn:
+        conn.execute("DELETE FROM invoices WHERE invoice_id = ?", (invoice_id,))
+    extraction._store.insert_invoice(invoice_id, invoice, business_id)

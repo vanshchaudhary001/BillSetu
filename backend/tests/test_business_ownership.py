@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 from datetime import date
 from decimal import Decimal
 from io import BytesIO
@@ -147,20 +148,26 @@ def test_migration_marks_legacy_records_unowned_and_keeps_them(data_dir):
         "audit_events.json",
     }
 
-    invoices = json.loads((data_dir / "invoices.json").read_text(encoding="utf-8"))
-    assert invoices["schema_version"] == 2
-    assert list(invoices["records"]) == ["inv-legacy"]
-    assert invoices["records"]["inv-legacy"]["business_id"] is None
-    assert invoices["records"]["inv-legacy"]["invoice"]["invoice_number"] == "SH/26-27/0041"
+    with sqlite3.connect(data_dir / "records.sqlite3") as conn:
+        conn.row_factory = sqlite3.Row
+        inv_rows = conn.execute("SELECT invoice_id, business_id, payload_json FROM invoices").fetchall()
+        doc_rows = conn.execute("SELECT document_id, business_id FROM documents").fetchall()
+    assert [r["invoice_id"] for r in inv_rows] == ["inv-legacy"]
+    assert inv_rows[0]["business_id"] is None
+    assert json.loads(inv_rows[0]["payload_json"])["invoice_number"] == "SH/26-27/0041"
 
-    documents = json.loads((data_dir / "documents.json").read_text(encoding="utf-8"))
-    assert documents["doc-legacy"]["record"]["business_id"] is None
-    assert documents["doc-legacy"]["record"]["document_id"] == "doc-legacy"
+    assert [r["document_id"] for r in doc_rows] == ["doc-legacy"]
+    assert doc_rows[0]["business_id"] is None
 
-    events = json.loads((data_dir / "audit_events.json").read_text(encoding="utf-8"))
-    assert len(events) == 1
-    assert events[0]["business_id"] is None
-    assert events[0]["event_id"] == "event-legacy"
+    assert (data_dir / "audit_events.sqlite3").exists()
+    assert not (data_dir / "audit_events.json").exists()
+    assert (data_dir / "audit_events.json.pre-sqlite.bak").exists()
+    with sqlite3.connect(data_dir / "audit_events.sqlite3") as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT event_id, business_id FROM audit_events ORDER BY seq ASC").fetchall()
+    assert len(rows) == 1
+    assert rows[0]["business_id"] is None
+    assert rows[0]["event_id"] == "event-legacy"
 
     marker = json.loads((data_dir / "storage_schema.json").read_text(encoding="utf-8"))
     assert marker["schema_version"] == 2
@@ -173,22 +180,20 @@ def test_migration_is_idempotent_and_does_not_duplicate(data_dir):
 
     first = migrate_persistent_storage(data_dir)
     assert first.applied is True
-    snapshot = {
-        name: (data_dir / name).read_bytes()
-        for name in ("invoices.json", "documents.json", "audit_events.json")
-    }
+    assert not (data_dir / "invoices.json").exists()
+    assert not (data_dir / "documents.json").exists()
 
     second = migrate_persistent_storage(data_dir)
 
     assert second.applied is False
     assert second.migrated_files == ()
-    for name, content in snapshot.items():
-        assert (data_dir / name).read_bytes() == content
 
-    invoices = json.loads((data_dir / "invoices.json").read_text(encoding="utf-8"))
-    assert len(invoices["records"]) == 1
-    events = json.loads((data_dir / "audit_events.json").read_text(encoding="utf-8"))
-    assert len(events) == 1
+    with sqlite3.connect(data_dir / "records.sqlite3") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM invoices").fetchone()[0] == 1
+        assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 1
+    with sqlite3.connect(data_dir / "audit_events.sqlite3") as conn:
+        count = conn.execute("SELECT COUNT(*) FROM audit_events").fetchone()[0]
+    assert count == 1
 
 
 def test_migration_on_fresh_state_changes_nothing(tmp_path):
@@ -209,11 +214,9 @@ def test_migration_leaves_owned_records_untouched(data_dir):
     report = migrate_persistent_storage(data_dir)
 
     assert report.applied is False
-    invoices = json.loads((data_dir / "invoices.json").read_text(encoding="utf-8"))
-    assert all(
-        entry["business_id"] == "business-a"
-        for entry in invoices["records"].values()
-    )
+    with sqlite3.connect(data_dir / "records.sqlite3") as conn:
+        rows = conn.execute("SELECT business_id FROM invoices").fetchall()
+    assert rows and all(row[0] == "business-a" for row in rows)
 
 
 def test_migrated_state_is_readable_after_restart(data_dir):
@@ -252,19 +255,24 @@ def test_new_document_invoice_and_audit_carry_business_ownership(data_dir):
     assert document.business_id == "business-a"
     assert pipeline.invoice_business_id(invoice_id) == "business-a"
 
-    documents_payload = json.loads(
-        (data_dir / "documents.json").read_text(encoding="utf-8")
-    )
-    assert documents_payload[uploaded.document_id]["record"]["business_id"] == "business-a"
+    with sqlite3.connect(data_dir / "records.sqlite3") as conn:
+        conn.row_factory = sqlite3.Row
+        doc_row = conn.execute(
+            "SELECT business_id FROM documents WHERE document_id = ?",
+            (uploaded.document_id,),
+        ).fetchone()
+        inv_row = conn.execute(
+            "SELECT business_id FROM invoices WHERE invoice_id = ?",
+            (invoice_id,),
+        ).fetchone()
+    assert doc_row["business_id"] == "business-a"
+    assert inv_row["business_id"] == "business-a"
 
-    invoices_payload = json.loads(
-        (data_dir / "invoices.json").read_text(encoding="utf-8")
-    )
-    assert invoices_payload["records"][invoice_id]["business_id"] == "business-a"
-
-    events_payload = json.loads(
-        (data_dir / "audit_events.json").read_text(encoding="utf-8")
-    )
+    with sqlite3.connect(data_dir / "audit_events.sqlite3") as conn:
+        conn.row_factory = sqlite3.Row
+        events_payload = conn.execute(
+            "SELECT business_id, event_type FROM audit_events ORDER BY seq ASC"
+        ).fetchall()
     assert events_payload
     assert all(event["business_id"] == "business-a" for event in events_payload)
     assert {event["event_type"] for event in events_payload} == {
@@ -283,7 +291,7 @@ def test_new_document_invoice_and_audit_carry_business_ownership(data_dir):
     )
     assert restarted_documents.get(uploaded.document_id).business_id == "business-a"
     assert restarted_pipeline.invoice_business_id(invoice_id) == "business-a"
-    assert restarted_audit.list_for_business("business-a") == restarted_audit._events
+    assert len(restarted_audit.list_for_business("business-a")) == len(events_payload)
     assert restarted_audit.list_for_business("business-b") == []
 
 
@@ -298,18 +306,22 @@ def test_cross_business_records_are_isolated_in_persistence(data_dir):
     document_b = asyncio.run(documents.upload(png_upload(), business_id="business-b"))
     _, invoice_b, _ = pipeline.extract(document_b.document_id, business_id="business-b")
 
-    invoices_payload = json.loads(
-        (data_dir / "invoices.json").read_text(encoding="utf-8")
-    )
-    assert invoices_payload["records"][invoice_a]["business_id"] == "business-a"
-    assert invoices_payload["records"][invoice_b]["business_id"] == "business-b"
-    assert len(invoices_payload["records"]) == 2
+    with sqlite3.connect(data_dir / "records.sqlite3") as conn:
+        conn.row_factory = sqlite3.Row
+        inv_map = {
+            r["invoice_id"]: r["business_id"]
+            for r in conn.execute("SELECT invoice_id, business_id FROM invoices").fetchall()
+        }
+        doc_map = {
+            r["document_id"]: r["business_id"]
+            for r in conn.execute("SELECT document_id, business_id FROM documents").fetchall()
+        }
+    assert inv_map[invoice_a] == "business-a"
+    assert inv_map[invoice_b] == "business-b"
+    assert len(inv_map) == 2
 
-    documents_payload = json.loads(
-        (data_dir / "documents.json").read_text(encoding="utf-8")
-    )
-    assert documents_payload[document_a.document_id]["record"]["business_id"] == "business-a"
-    assert documents_payload[document_b.document_id]["record"]["business_id"] == "business-b"
+    assert doc_map[document_a.document_id] == "business-a"
+    assert doc_map[document_b.document_id] == "business-b"
 
     events_a = audit.list_for_business("business-a")
     events_b = audit.list_for_business("business-b")
@@ -334,7 +346,8 @@ def test_document_cannot_produce_an_invoice_for_another_business(data_dir):
     with pytest.raises(OwnershipConflictError):
         pipeline.extract(uploaded.document_id, business_id="business-b")
 
-    assert not (data_dir / "invoices.json").exists()
+    with sqlite3.connect(data_dir / "records.sqlite3") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM invoices").fetchone()[0] == 0
     assert documents.get(uploaded.document_id).business_id == "business-a"
     assert documents.get(uploaded.document_id).invoice_id is None
 
@@ -349,10 +362,12 @@ def test_legacy_document_stays_unowned_when_extracted(data_dir):
     _, invoice_id, _ = pipeline.extract(legacy.document_id, business_id="business-a")
 
     assert pipeline.invoice_business_id(invoice_id) == "business-a"
-    documents_payload = json.loads(
-        (data_dir / "documents.json").read_text(encoding="utf-8")
-    )
-    assert documents_payload[legacy.document_id]["record"]["business_id"] is None
+    with sqlite3.connect(data_dir / "records.sqlite3") as conn:
+        row = conn.execute(
+            "SELECT business_id FROM documents WHERE document_id = ?",
+            (legacy.document_id,),
+        ).fetchone()
+    assert row[0] is None
     assert documents.get(legacy.document_id).business_id is None
 
 
@@ -396,10 +411,12 @@ def test_authenticated_upload_persists_session_business_ownership(authenticated_
     payload = response.json()
     assert payload["business_id"] == business_id
 
-    documents_payload = json.loads(
-        (tmp_path / "documents.json").read_text(encoding="utf-8")
-    )
-    assert documents_payload[payload["document_id"]]["record"]["business_id"] == business_id
+    with sqlite3.connect(tmp_path / "records.sqlite3") as conn:
+        row = conn.execute(
+            "SELECT business_id FROM documents WHERE document_id = ?",
+            (payload["document_id"],),
+        ).fetchone()
+    assert row[0] == business_id
 
     # Phase 8B-6: uploads require an authenticated business context, so an
     # anonymous client is rejected instead of creating an unowned record.

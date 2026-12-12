@@ -35,7 +35,7 @@ jobs:
 
       - name: Run backend tests
         working-directory: backend
-        run: pytest -q
+        run: python -m pytest -q
 
   frontend-build:
     name: Frontend Build

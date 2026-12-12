@@ -320,3 +320,10 @@ test('18. Backend confirmation persistence: confirmBackendInvoiceRecord syncs co
   assert.match(appSource, /confirmBackendInvoice/);
   assert.match(appSource, /confirmBackendInvoiceRecord/);
 });
+
+test('19. Uploaded PDF media type and BackendGstr1Results invoice number fallback', () => {
+  const appSource = readFileSync(new URL('../src/App.jsx', import.meta.url), 'utf8');
+  assert.match(appSource, /sourceMediaType:\s*result\[0\]\.sourceMediaType\s*\|\|\s*file\.type/);
+  assert.match(appSource, /sourceMediaType\?\.startsWith\('application\/pdf'\)/);
+  assert.match(appSource, /invoice\.no\s*\|\|\s*invoice\.invoiceNumber\s*\|\|\s*result\?\.invoice_number/);
+});

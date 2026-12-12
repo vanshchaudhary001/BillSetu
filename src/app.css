@@ -68,7 +68,8 @@
 .auth-footer-v2{display:flex;align-items:center;justify-content:space-between;gap:10px;width:min(1010px,100%);margin:0 auto;padding:0 24px 16px;color:#9aa49d;font-size:9px}
 .profile-row-v2{display:flex;align-items:center;gap:4px;margin-top:12px;border-top:1px solid #ffffff1a;padding-top:8px}
 .profile-row-v2 .profile-v2{flex:1;min-width:0;margin-top:0;border-top:0;padding:6px 5px 4px}
-.profile-row-v2 .profile-v2 b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.profile-row-v2 .profile-v2>div{min-width:0;flex:1}
+.profile-row-v2 .profile-v2 b,.profile-row-v2 .profile-v2 small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .signout-v2{flex:none;color:#a9bcad;padding:7px;border-radius:8px;border:0;background:transparent;display:grid;place-items:center}
 .signout-v2:hover{background:#ffffff14;color:#fff}
 .signout-v2:disabled{opacity:.5;cursor:progress}
